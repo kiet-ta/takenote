@@ -40,7 +40,7 @@ cargo install --path . --locked      # installs ~/.cargo/bin/takenote
 
 ### Hyprland configuration
 
-Add these three things to `~/.config/hypr/hyprland.lua` (the Lua configuration used by Hyprland 0.55 and newer):
+Add these to `~/.config/hypr/hyprland.lua` (the Lua configuration used by Hyprland 0.55 and newer). The first three are needed; the last one is optional:
 
 ```lua
 -- 1. Toggle the note window: hidden -> new page, visible -> hide.
@@ -49,16 +49,37 @@ hl.bind("SUPER + SHIFT + N", hl.dsp.exec_cmd("~/.cargo/bin/takenote"))
 -- 2. Start the background process at login (put it where your other autostart commands are).
 hl.exec_cmd("~/.cargo/bin/takenote --background")
 
--- 3. Make the window a small floating, centered, square-cornered rectangle.
+-- 3. Make the window a small floating, square-cornered rectangle in the top-right corner,
+--    24 px from the screen edges. Use `center = true` instead of `move` to centre it.
 hl.window_rule({
   match = { class = "^(io\\.github\\.kiet-ta\\.takenote)$" },
   float = true,
   size = { 346, 389 },
-  center = true,
+  move = { "monitor_w-window_w-24", "24" },
   border_size = 0, -- the page draws its own thin frame
   rounding = 0,    -- Hyprland rounds every window by default; keep the corners square
 })
 ```
+
+Optional: if you use `decoration.dim_inactive`, every window that is not focused gets darker, so the windows you are reading while you write would dim as soon as the note takes focus. This turns dimming off while the note is open and restores it when the note hides:
+
+```lua
+local dim_inactive_default = true -- the value you set in decoration.dim_inactive
+local takenote_class = "io.github.kiet-ta.takenote"
+
+hl.on("window.open", function(w)
+  if w.class == takenote_class then
+    hl.config({ decoration = { dim_inactive = false } })
+  end
+end)
+hl.on("window.close", function(w)
+  if w.class == takenote_class then
+    hl.config({ decoration = { dim_inactive = dim_inactive_default } })
+  end
+end)
+```
+
+(Checked on Hyprland 0.56.2 by reading the option back with `hyprctl getoption decoration:dim_inactive`: `false` while the note is open, `true` after it hides. The visual effect on other windows was not measured. A config reload while the note is open turns dimming back on until the next open or close.)
 
 If you still use the classic `hyprland.conf` syntax, translate the same three rules for your Hyprland version; they are not tested here.
 The window class (Wayland app id) is `io.github.kiet-ta.takenote`.

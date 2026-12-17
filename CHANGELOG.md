@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- Documentation: the Hyprland example now places the window in the top-right corner (24 px from the edges) and includes an optional snippet that keeps other windows from dimming while the note is open.
+
 ## [0.1.0] - 2026-12-17
 
 First release.

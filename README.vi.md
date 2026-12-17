@@ -37,7 +37,7 @@ cargo install --path . --locked      # cài vào ~/.cargo/bin/takenote
 
 ### Cấu hình Hyprland
 
-Thêm ba phần sau vào `~/.config/hypr/hyprland.lua` (cấu hình Lua của Hyprland 0.55 trở lên):
+Thêm các phần sau vào `~/.config/hypr/hyprland.lua` (cấu hình Lua của Hyprland 0.55 trở lên). Ba phần đầu là cần thiết, phần cuối là tùy chọn:
 
 ```lua
 -- 1. Bật/tắt cửa sổ: đang ẩn thì mở trang mới, đang hiện thì ẩn.
@@ -46,16 +46,37 @@ hl.bind("SUPER + SHIFT + N", hl.dsp.exec_cmd("~/.cargo/bin/takenote"))
 -- 2. Chạy tiến trình nền khi đăng nhập (đặt cạnh các lệnh tự khởi động khác).
 hl.exec_cmd("~/.cargo/bin/takenote --background")
 
--- 3. Cửa sổ nổi, ở giữa, hình chữ nhật vuông góc.
+-- 3. Cửa sổ nổi, hình chữ nhật vuông góc, ở góc trên phải, cách mép màn hình 24 px.
+--    Muốn đặt ở giữa thì dùng `center = true` thay cho `move`.
 hl.window_rule({
   match = { class = "^(io\\.github\\.kiet-ta\\.takenote)$" },
   float = true,
   size = { 346, 389 },
-  center = true,
+  move = { "monitor_w-window_w-24", "24" },
   border_size = 0, -- trang tự vẽ khung mỏng
   rounding = 0,    -- Hyprland bo góc mọi cửa sổ theo mặc định; giữ góc vuông
 })
 ```
+
+Tùy chọn: nếu bạn bật `decoration.dim_inactive`, mọi cửa sổ không được chọn đều bị làm tối, nên các cửa sổ bạn đang đọc sẽ tối đi ngay khi note nhận focus. Đoạn sau tắt làm tối trong lúc note đang mở và bật lại khi note ẩn:
+
+```lua
+local dim_inactive_default = true -- giá trị bạn đặt trong decoration.dim_inactive
+local takenote_class = "io.github.kiet-ta.takenote"
+
+hl.on("window.open", function(w)
+  if w.class == takenote_class then
+    hl.config({ decoration = { dim_inactive = false } })
+  end
+end)
+hl.on("window.close", function(w)
+  if w.class == takenote_class then
+    hl.config({ decoration = { dim_inactive = dim_inactive_default } })
+  end
+end)
+```
+
+(Đã kiểm tra trên Hyprland 0.56.2 bằng cách đọc lại tùy chọn với `hyprctl getoption decoration:dim_inactive`: `false` khi note mở, `true` sau khi ẩn. Hiệu ứng nhìn thấy trên các cửa sổ khác chưa được đo. Nếu tải lại cấu hình lúc note đang mở thì dim bật lại cho tới lần mở hoặc ẩn tiếp theo.)
 
 Nếu bạn dùng `hyprland.conf` kiểu cũ, hãy chuyển ba quy tắc trên sang cú pháp của phiên bản Hyprland bạn đang dùng; phần đó chưa được thử ở đây.
 Class cửa sổ (app id Wayland) là `io.github.kiet-ta.takenote`.

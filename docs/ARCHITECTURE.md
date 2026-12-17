@@ -18,7 +18,7 @@ takenote is a Rust program (`gtk4` crate 0.11, GTK 4.12+). The code is split so 
 - `takenote --background`: make sure the process runs, show nothing (autostart).
 - `takenote --quit`: save and exit. `takenote <file.md>`: open one note.
 
-The window is an ordinary toplevel, not a layer-shell surface. Hyprland window rules make it floating, centered and sized. A plain toplevel receives text input from the input method (text-input-v3 with fcitx5) the same way every other GTK window does, and that was verified for Vietnamese Telex early on.
+The window is an ordinary toplevel, not a layer-shell surface. Hyprland window rules make it floating, positioned and sized. A plain toplevel receives text input from the input method (text-input-v3 with fcitx5) the same way every other GTK window does, and that was verified for Vietnamese Telex early on.
 
 ## Ruled paper: aligning text with the lines
 
