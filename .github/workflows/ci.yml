@@ -16,7 +16,7 @@ jobs:
     steps:
       - name: Install dependencies
         run: pacman -Syu --noconfirm --needed base-devel git rust gtk4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Format
         run: cargo fmt --check
       - name: Clippy
