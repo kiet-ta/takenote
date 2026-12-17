@@ -1,0 +1,95 @@
+# takenote
+
+[English](README.md)
+
+Cửa sổ ghi chú nhanh dạng tờ giấy kẻ dòng cho **Hyprland** trên **Arch Linux**.
+Bấm một phím, gõ, bấm `Esc`. Mỗi ghi chú là một file Markdown thường, tên lấy từ dòng đầu.
+
+![cửa sổ takenote](docs/screenshot.png)
+
+## Tính năng
+
+- Mở ngay: một tiến trình nền giữ sẵn cửa sổ, con trỏ đã nằm trong trang.
+- Mỗi lần mở là một trang trắng mới; gõ chữ đầu tiên mới có file trên đĩa.
+- Tự lưu sau khi ngừng gõ 1 giây và khi ẩn cửa sổ; ghi file nguyên tử (ghi file tạm rồi đổi tên).
+- Ghi chú là file `.md` trong `~/notes/`, ví dụ `2026-01-15 09.30 Calculus II by parts.md`. Tên theo dòng đầu cho đến khi bạn đổi tên bằng `Ctrl+R`.
+- `Ctrl+K`: danh sách và tìm kiếm, không phân biệt hoa thường và dấu (`tieng viet` tìm được `tiếng việt`), hiểu ngày (`17/12`, `17/12/2026`, `2026-12-17`, `21:05`).
+- Giấy kẻ dòng: chữ nằm trên đường kẻ, kể cả dòng tự xuống hàng và dấu tiếng Việt chồng nhau.
+- Soạn thảo gọn: in đậm (`**chữ**`), xóa dòng, hoàn tác và làm lại.
+- Phát triển với fcitx5 và gõ Telex (fcitx5-bamboo).
+- Không dùng mạng, không thu thập dữ liệu, không có file cấu hình.
+
+## Yêu cầu
+
+- Arch Linux (các bản phân phối khác chưa thử).
+- Hyprland, phát triển và thử trên 0.56.2 với cấu hình Lua.
+- GTK 4.12 trở lên (build và thử trên 4.24.1) và Rust.
+- Font khuyến nghị: Monaspace Krypton (`otf-monaspace` trong kho `extra`). Không có font này, trang dùng font monospace mặc định và khoảng cách dòng (tính theo Krypton) có thể chật hơn lý tưởng với dấu cao.
+
+## Cài đặt
+
+```sh
+sudo pacman -S --needed gtk4 rust base-devel otf-monaspace
+git clone https://github.com/kiet-ta/takenote.git
+cd takenote
+cargo install --path . --locked      # cài vào ~/.cargo/bin/takenote
+```
+
+### Cấu hình Hyprland
+
+Thêm ba phần sau vào `~/.config/hypr/hyprland.lua` (cấu hình Lua của Hyprland 0.55 trở lên):
+
+```lua
+-- 1. Bật/tắt cửa sổ: đang ẩn thì mở trang mới, đang hiện thì ẩn.
+hl.bind("SUPER + SHIFT + N", hl.dsp.exec_cmd("~/.cargo/bin/takenote"))
+
+-- 2. Chạy tiến trình nền khi đăng nhập (đặt cạnh các lệnh tự khởi động khác).
+hl.exec_cmd("~/.cargo/bin/takenote --background")
+
+-- 3. Cửa sổ nổi, ở giữa, hình chữ nhật vuông góc.
+hl.window_rule({
+  match = { class = "^(io\\.github\\.kiet-ta\\.takenote)$" },
+  float = true,
+  size = { 346, 389 },
+  center = true,
+  border_size = 0, -- trang tự vẽ khung mỏng
+  rounding = 0,    -- Hyprland bo góc mọi cửa sổ theo mặc định; giữ góc vuông
+})
+```
+
+Nếu bạn dùng `hyprland.conf` kiểu cũ, hãy chuyển ba quy tắc trên sang cú pháp của phiên bản Hyprland bạn đang dùng; phần đó chưa được thử ở đây.
+Class cửa sổ (app id Wayland) là `io.github.kiet-ta.takenote`.
+
+## Cách dùng
+
+| Phím | Việc |
+|---|---|
+| `SUPER+SHIFT+N` | Hiện trang trắng mới; bấm lần nữa để ẩn |
+| `Esc` | Đóng danh sách hoặc ô đổi tên; không có gì mở thì lưu và ẩn. Khi bộ gõ đang giữ một từ chưa chốt, `Esc` dành cho bộ gõ trước |
+| `Ctrl+K` | Danh sách và tìm kiếm (mới nhất ở trên); `Enter` mở, `Lên`/`Xuống` di chuyển |
+| `Ctrl+R` | Đổi tên ghi chú (để trống: lại theo dòng đầu) |
+| `Ctrl+B` | In đậm đoạn chọn; không chọn gì thì bật/tắt đậm khi đang gõ |
+| `Ctrl+Shift+K` | Xóa dòng hiện tại |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Hoàn tác / làm lại |
+| `Ctrl+N` | Lưu trang này và mở trang mới |
+
+Dòng lệnh: `takenote` (bật/tắt), `takenote --background` (chạy nền, không hiện cửa sổ), `takenote --quit` (lưu và thoát), `takenote <file.md>` (mở một ghi chú). Đặt `TAKENOTE_DIR` để lưu ghi chú ở thư mục khác `~/notes`.
+
+## Hạn chế đã biết
+
+- Mới thử trên một máy (Arch Linux, Hyprland 0.56.2, GTK 4.24.1, tỉ lệ màn hình 1,25, fcitx5-bamboo); máy khác có thể khác.
+- Thỉnh thoảng Hyprland mở cửa sổ mà không chuyển focus. Ứng dụng xin focus lại sau 150, 400 và 800 ms. Trong một lần chạy 40 vòng, cửa sổ luôn có focus trong vòng 1 giây; đó là mẫu đo, không phải bảo đảm.
+- Ẩn cửa sổ bằng phím tắt đúng lúc bộ gõ đang giữ một từ chưa chốt (Telex giữ từ cho đến khi bấm cách) có thể làm mất từ đó.
+- Nếu tiến trình bị tắt bằng SIGTERM, có thể mất tối đa khoảng 1 giây chữ gõ cuối. `takenote --quit` thì lưu trước.
+- Kích thước, màu và phím tắt cố định trong mã nguồn, không có file cài đặt.
+- Chưa có soạn thảo kiểu vi, ảnh hay đồng bộ.
+
+## Tài liệu
+
+- [Kiến trúc và quyết định thiết kế](docs/ARCHITECTURE.md) (tiếng Anh)
+- [Kiểm thử và kết quả đo](docs/TESTING.md) (tiếng Anh)
+- [Đóng góp](CONTRIBUTING.md), [Quy tắc ứng xử](CODE_OF_CONDUCT.md), [Chính sách bảo mật](SECURITY.md), [Lịch sử thay đổi](CHANGELOG.md)
+
+## Giấy phép
+
+[MIT](LICENSE)

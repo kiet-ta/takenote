@@ -1,0 +1,71 @@
+name: Bug report
+description: Something does not work as described in the README
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Focus, line alignment and text input depend on your setup, so the environment fields matter.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Press SUPER+SHIFT+N
+        2. Type ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: takenote version
+      description: Output of `cargo pkgid` in your checkout, or the commit hash.
+    validations:
+      required: true
+  - type: input
+    id: hyprland
+    attributes:
+      label: Hyprland version
+      description: First line of `hyprctl version`.
+    validations:
+      required: true
+  - type: input
+    id: gtk
+    attributes:
+      label: GTK 4 version
+      description: Output of `pkg-config --modversion gtk4`.
+    validations:
+      required: true
+  - type: input
+    id: scale
+    attributes:
+      label: Display scale
+      description: The `scale` of your monitor in `hyprctl monitors -j`.
+  - type: input
+    id: ime
+    attributes:
+      label: Input method
+      description: For example fcitx5 with bamboo, or none.
+  - type: dropdown
+    id: distro
+    attributes:
+      label: Distribution
+      options:
+        - Arch Linux
+        - Another Arch-based distribution
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots, logs, anything else
+      description: Run `TAKENOTE_DEBUG=1 takenote --background` from a terminal to see layout measurements. Please remove anything private from screenshots and logs before posting.

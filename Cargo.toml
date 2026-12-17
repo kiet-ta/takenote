@@ -1,0 +1,19 @@
+[package]
+name = "takenote"
+version = "0.1.0"
+edition = "2021"
+description = "Tiny paper-style popup note window for Hyprland on Arch Linux (GTK4)"
+license = "MIT"
+repository = "https://github.com/kiet-ta/takenote"
+readme = "README.md"
+keywords = ["takenote", "hyprland", "arch-linux", "notes", "gtk4"]
+categories = ["gui"]
+publish = false
+
+[dependencies]
+gtk4 = { version = "0.11.5", features = ["v4_12"] }
+unicode-normalization = "0.1"
+
+[profile.release]
+opt-level = 2
+strip = true
