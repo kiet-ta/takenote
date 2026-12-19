@@ -771,8 +771,44 @@ fn build(app: &gtk::Application) -> Rc<Ui> {
         ui.win.add_controller(esc);
     }
 
+    install_drag_to_move(&ui.win);
     register_actions(app, &ui);
     ui
+}
+
+/// Press and drag anywhere on the note moves it, no compositor modifier needed. The text view would
+/// otherwise take the drag as a mouse selection, so this gesture runs in the capture phase and claims
+/// the pointer once it passes GTK's drag threshold; a plain click still places the cursor.
+/// Shift+drag is left to the text view, which selects from the cursor to the pointer.
+fn install_drag_to_move(win: &gtk::ApplicationWindow) {
+    let drag = gtk::GestureDrag::new();
+    drag.set_button(gdk::BUTTON_PRIMARY);
+    drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = win.downgrade();
+    drag.connect_drag_update(move |g, dx, dy| {
+        let Some(win) = weak.upgrade() else { return };
+        if !win.drag_check_threshold(0, 0, dx as i32, dy as i32)
+            || g.current_event_state()
+                .contains(gdk::ModifierType::SHIFT_MASK)
+        {
+            return;
+        }
+        let (Some((x, y)), Some(device), Some(surface)) =
+            (g.start_point(), g.device(), win.surface())
+        else {
+            return;
+        };
+        let Ok(toplevel) = surface.downcast::<gdk::Toplevel>() else {
+            return;
+        };
+        let (tx, ty) = win.surface_transform();
+        let time = g.current_event_time();
+        g.set_state(gtk::EventSequenceState::Claimed);
+        toplevel.begin_move(&device, gdk::BUTTON_PRIMARY as i32, x + tx, y + ty, time);
+        // The compositor owns the pointer from here and GTK may never see the release.
+        g.reset();
+    });
+    win.add_controller(drag);
 }
 
 fn register_actions(app: &gtk::Application, ui: &Rc<Ui>) {

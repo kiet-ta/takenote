@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- Press and drag anywhere on the note moves it, without a compositor modifier. Selecting text with the mouse is now `Shift`+click or `Shift`+drag from the cursor.
+- The window is 346×311 (height reduced by 20% from 389).
+- Documentation: optional Hyprland snippet that reopens the note where it was last left.
 - Documentation: the Hyprland example now places the window in the top-right corner (24 px from the edges) and includes an optional snippet that keeps other windows from dimming while the note is open.
 
 ## [0.1.0] - 2026-12-17

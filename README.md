@@ -40,7 +40,7 @@ cargo install --path . --locked      # installs ~/.cargo/bin/takenote
 
 ### Hyprland configuration
 
-Add these to `~/.config/hypr/hyprland.lua` (the Lua configuration used by Hyprland 0.55 and newer). The first three are needed; the last one is optional:
+Add these to `~/.config/hypr/hyprland.lua` (the Lua configuration used by Hyprland 0.55 and newer). The first three are needed; the ones after them are optional:
 
 ```lua
 -- 1. Toggle the note window: hidden -> new page, visible -> hide.
@@ -54,7 +54,7 @@ hl.exec_cmd("~/.cargo/bin/takenote --background")
 hl.window_rule({
   match = { class = "^(io\\.github\\.kiet-ta\\.takenote)$" },
   float = true,
-  size = { 346, 389 },
+  size = { 346, 311 },
   move = { "monitor_w-window_w-24", "24" },
   border_size = 0, -- the page draws its own thin frame
   rounding = 0,    -- Hyprland rounds every window by default; keep the corners square
@@ -81,6 +81,42 @@ end)
 
 (Checked on Hyprland 0.56.2 by reading the option back with `hyprctl getoption decoration:dim_inactive`: `false` while the note is open, `true` after it hides. The visual effect on other windows was not measured. A config reload while the note is open turns dimming back on until the next open or close.)
 
+Optional: open the note where you last left it. A Wayland window cannot place itself, so Hyprland has to remember the spot. Put this after the window rule above:
+
+```lua
+local state = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")
+local position_file = state .. "/takenote-position"
+
+local function place(x, y)
+  hl.window_rule({
+    name = "takenote-position", -- same name: the new rule replaces the old one
+    match = { class = "^(io\\.github\\.kiet-ta\\.takenote)$" },
+    move = { "min(" .. x .. ",monitor_w-window_w)", "min(" .. y .. ",monitor_h-window_h)" },
+  })
+end
+
+local f = io.open(position_file, "r")
+if f then
+  local x, y = (f:read("l") or ""):match("^(%d+) (%d+)$")
+  f:close()
+  if x then place(x, y) end
+end
+
+hl.on("window.close", function(w)
+  if w.class ~= "io.github.kiet-ta.takenote" or not w.monitor then return end
+  local x = math.max(0, math.floor(w.at.x - w.monitor.x))
+  local y = math.max(0, math.floor(w.at.y - w.monitor.y))
+  place(x, y)
+  local out = io.open(position_file, "w")
+  if out then
+    out:write(x, " ", y, "\n")
+    out:close()
+  end
+end)
+```
+
+(Checked on Hyprland 0.56.2 with one monitor: the spot survives hiding and `hyprctl reload`, and a saved spot outside the screen is pulled back inside. A second monitor was not tested.)
+
 If you still use the classic `hyprland.conf` syntax, translate the same three rules for your Hyprland version; they are not tested here.
 The window class (Wayland app id) is `io.github.kiet-ta.takenote`.
 
@@ -96,6 +132,8 @@ The window class (Wayland app id) is `io.github.kiet-ta.takenote`.
 | `Ctrl+Shift+K` | Delete the current line |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
 | `Ctrl+N` | Save this page and start a new one |
+
+Mouse: press and drag anywhere on the note to move it. To select text, click where it starts, then `Shift`+click or `Shift`+drag to where it ends.
 
 Command line:
 

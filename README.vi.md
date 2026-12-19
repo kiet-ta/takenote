@@ -37,7 +37,7 @@ cargo install --path . --locked      # cài vào ~/.cargo/bin/takenote
 
 ### Cấu hình Hyprland
 
-Thêm các phần sau vào `~/.config/hypr/hyprland.lua` (cấu hình Lua của Hyprland 0.55 trở lên). Ba phần đầu là cần thiết, phần cuối là tùy chọn:
+Thêm các phần sau vào `~/.config/hypr/hyprland.lua` (cấu hình Lua của Hyprland 0.55 trở lên). Ba phần đầu là cần thiết, các phần sau là tùy chọn:
 
 ```lua
 -- 1. Bật/tắt cửa sổ: đang ẩn thì mở trang mới, đang hiện thì ẩn.
@@ -51,7 +51,7 @@ hl.exec_cmd("~/.cargo/bin/takenote --background")
 hl.window_rule({
   match = { class = "^(io\\.github\\.kiet-ta\\.takenote)$" },
   float = true,
-  size = { 346, 389 },
+  size = { 346, 311 },
   move = { "monitor_w-window_w-24", "24" },
   border_size = 0, -- trang tự vẽ khung mỏng
   rounding = 0,    -- Hyprland bo góc mọi cửa sổ theo mặc định; giữ góc vuông
@@ -78,6 +78,42 @@ end)
 
 (Đã kiểm tra trên Hyprland 0.56.2 bằng cách đọc lại tùy chọn với `hyprctl getoption decoration:dim_inactive`: `false` khi note mở, `true` sau khi ẩn. Hiệu ứng nhìn thấy trên các cửa sổ khác chưa được đo. Nếu tải lại cấu hình lúc note đang mở thì dim bật lại cho tới lần mở hoặc ẩn tiếp theo.)
 
+Tùy chọn: mở note đúng chỗ bạn để lần trước. Cửa sổ Wayland không tự đặt vị trí được, nên Hyprland phải nhớ hộ. Đặt đoạn này sau window rule ở trên:
+
+```lua
+local state = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")
+local position_file = state .. "/takenote-position"
+
+local function place(x, y)
+  hl.window_rule({
+    name = "takenote-position", -- cùng tên: rule mới thay rule cũ
+    match = { class = "^(io\\.github\\.kiet-ta\\.takenote)$" },
+    move = { "min(" .. x .. ",monitor_w-window_w)", "min(" .. y .. ",monitor_h-window_h)" },
+  })
+end
+
+local f = io.open(position_file, "r")
+if f then
+  local x, y = (f:read("l") or ""):match("^(%d+) (%d+)$")
+  f:close()
+  if x then place(x, y) end
+end
+
+hl.on("window.close", function(w)
+  if w.class ~= "io.github.kiet-ta.takenote" or not w.monitor then return end
+  local x = math.max(0, math.floor(w.at.x - w.monitor.x))
+  local y = math.max(0, math.floor(w.at.y - w.monitor.y))
+  place(x, y)
+  local out = io.open(position_file, "w")
+  if out then
+    out:write(x, " ", y, "\n")
+    out:close()
+  end
+end)
+```
+
+(Đã kiểm tra trên Hyprland 0.56.2 với một màn hình: vị trí còn giữ sau khi ẩn và sau `hyprctl reload`, vị trí nằm ngoài màn hình được kéo vào trong. Chưa thử với màn hình thứ hai.)
+
 Nếu bạn dùng `hyprland.conf` kiểu cũ, hãy chuyển ba quy tắc trên sang cú pháp của phiên bản Hyprland bạn đang dùng; phần đó chưa được thử ở đây.
 Class cửa sổ (app id Wayland) là `io.github.kiet-ta.takenote`.
 
@@ -93,6 +129,8 @@ Class cửa sổ (app id Wayland) là `io.github.kiet-ta.takenote`.
 | `Ctrl+Shift+K` | Xóa dòng hiện tại |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Hoàn tác / làm lại |
 | `Ctrl+N` | Lưu trang này và mở trang mới |
+
+Chuột: giữ và kéo ở bất kỳ đâu trên tờ giấy để di chuyển. Muốn bôi chọn chữ: bấm vào chỗ đầu, rồi giữ `Shift` và bấm hoặc kéo tới chỗ cuối.
 
 Dòng lệnh: `takenote` (bật/tắt), `takenote --background` (chạy nền, không hiện cửa sổ), `takenote --quit` (lưu và thoát), `takenote <file.md>` (mở một ghi chú). Đặt `TAKENOTE_DIR` để lưu ghi chú ở thư mục khác `~/notes`.
 

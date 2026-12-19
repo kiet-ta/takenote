@@ -8,9 +8,10 @@ pub const FRAME: i32 = 2;
 /// Corner radius. 0 = square corners: the user found a hard-edged rectangle easier to type in (2026-12-17).
 /// The reference picture had ~24px rounded corners.
 pub const R_OUT: f64 = 0.0;
-/// Window size: 90% per side of the previous 384x432 (user asked for 10% smaller), rounded to whole px.
+/// Window size. Width is 90% of an earlier 384px; height was 389px and was then cut by 20% on request
+/// (389 * 0.8 = 311.2, rounded to whole px). The Hyprland window rule in the READMEs repeats both numbers.
 pub const WIN_W: i32 = 346;
-pub const WIN_H: i32 = 389;
+pub const WIN_H: i32 = 311;
 /// Red margin at 49px of the 351px-wide reference picture, i.e. 14% of the window width (48px at 346px).
 pub const MARGIN_X: i32 = (WIN_W * 49 + 175) / 351;
 
