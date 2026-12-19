@@ -8,7 +8,7 @@ Press a key, type, press `Esc`. Every note is a plain Markdown file named after 
 
 [Tiếng Việt](README.vi.md)
 
-![takenote window](docs/screenshot.png)
+<img src="docs/screenshot.png" width="346" alt="takenote window">
 
 ## Features
 

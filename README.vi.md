@@ -5,7 +5,7 @@
 Cửa sổ ghi chú nhanh dạng tờ giấy kẻ dòng cho **Hyprland** trên **Arch Linux**.
 Bấm một phím, gõ, bấm `Esc`. Mỗi ghi chú là một file Markdown thường, tên lấy từ dòng đầu.
 
-![cửa sổ takenote](docs/screenshot.png)
+<img src="docs/screenshot.png" width="346" alt="cửa sổ takenote">
 
 ## Tính năng
 

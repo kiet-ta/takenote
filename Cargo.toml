@@ -1,6 +1,6 @@
 [package]
 name = "takenote"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Tiny paper-style popup note window for Hyprland on Arch Linux (GTK4)"
 license = "MIT"
