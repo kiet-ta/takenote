@@ -2,7 +2,7 @@
 
 use gtk4::cairo;
 
-pub const FONT_PX: f64 = 14.0;
+pub const FONT_PX: f64 = 16.0;
 /// Frame thickness: the reference picture had 8px (of 351px); halved to 4px on request, then thinned to 2px.
 pub const FRAME: i32 = 2;
 /// Corner radius. 0 = square corners: the user found a hard-edged rectangle easier to type in (2026-12-17).
@@ -20,6 +20,10 @@ pub const PAPER_HEX: u32 = 0xFBFDFD;
 pub const RULE_HEX: u32 = 0x96BAD2;
 pub const MARGIN_HEX: u32 = 0xE9ADAB;
 pub const INK_HEX: u32 = 0x2A2D30;
+/// The date on the line between two parts of a merged note; the line itself is the margin red.
+pub const SEPARATOR_TEXT_HEX: u32 = 0xB03A2E;
+/// The date is smaller than the text, so it reads as a label and not as part of the note.
+const SEPARATOR_FONT_PX: f64 = 11.0;
 
 /// Tallest and deepest Vietnamese glyphs of Monaspace Krypton Bold, in em (measured from the font file:
 /// tallest `Ẳ` = 1.129, deepest `ỵ` = -0.466 -> 0.47 rounded up). Their sum bounds what a row must hold.
@@ -28,7 +32,7 @@ const GLYPH_DOWN_EM: f64 = 0.47;
 /// Pixels left between a row's deepest descender and the next row's tallest mark.
 const CLEARANCE_PX: i32 = 3;
 
-/// Distance between two rules in px: ceil((1.129 + 0.47) * 14) + 3 = 26.
+/// Distance between two rules in px: ceil((1.129 + 0.47) * 16) + 3 = 29.
 pub fn pitch() -> i32 {
     ((GLYPH_UP_EM + GLYPH_DOWN_EM) * FONT_PX).ceil() as i32 + CLEARANCE_PX
 }
@@ -40,26 +44,22 @@ pub struct Geometry {
     pub pitch: f64,
 }
 
-/// y of every rule that is visible: rows are `first_baseline + i * pitch - scroll`, i >= 0.
-pub fn rule_ys(g: &Geometry, scroll: f64, area_h: f64) -> Vec<f64> {
-    let top = scroll - g.first_baseline;
-    let first = if top <= 0.0 {
-        0
-    } else {
-        (top / g.pitch).floor() as i64
-    };
+/// y of every rule to draw. `paragraphs` are the (top, height) of the paragraphs in view, in view
+/// coordinates. Each paragraph places its own rules, so rounding in one (GTK makes a wrapped paragraph
+/// 1px taller than its rows) does not add up down the page. Below the text they carry on one pitch apart.
+pub fn rule_ys(g: &Geometry, paragraphs: &[(f64, f64)], area_h: f64) -> Vec<f64> {
     let mut ys = Vec::new();
-    let mut i = first;
-    loop {
-        let y = g.first_baseline + i as f64 * g.pitch - scroll;
-        if y > area_h {
-            break;
-        }
-        if y >= 0.0 {
-            ys.push(y);
-        }
-        i += 1;
+    let mut next = g.first_baseline;
+    for &(top, height) in paragraphs {
+        let rows = (height / g.pitch).round().max(1.0) as i64;
+        ys.extend((0..rows).map(|row| top + g.first_baseline + row as f64 * g.pitch));
+        next = top + g.first_baseline + rows as f64 * g.pitch;
     }
+    while next <= area_h {
+        ys.push(next);
+        next += g.pitch;
+    }
+    ys.retain(|&y| y >= 0.0 && y <= area_h);
     ys
 }
 
@@ -82,7 +82,7 @@ fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     cr.close_path();
 }
 
-pub fn draw(cr: &cairo::Context, w: f64, h: f64, g: &Geometry, scroll: f64) {
+pub fn draw(cr: &cairo::Context, w: f64, h: f64, g: &Geometry, paragraphs: &[(f64, f64)]) {
     let f = FRAME as f64;
     set_hex(cr, FRAME_HEX);
     rounded_rect(cr, 0.0, 0.0, w, h, R_OUT);
@@ -94,7 +94,7 @@ pub fn draw(cr: &cairo::Context, w: f64, h: f64, g: &Geometry, scroll: f64) {
     cr.clip();
 
     set_hex(cr, RULE_HEX);
-    for y in rule_ys(g, scroll, h) {
+    for y in rule_ys(g, paragraphs, h) {
         cr.rectangle(f, y, w - 2.0 * f, 1.0);
     }
     let _ = cr.fill();
@@ -104,49 +104,114 @@ pub fn draw(cr: &cairo::Context, w: f64, h: f64, g: &Geometry, scroll: f64) {
     let _ = cr.fill();
 }
 
+/// Rows of ruled paper that a picture of `w`×`h` pixels takes when it is drawn `width` px wide.
+pub fn image_rows(width: i32, w: i32, h: i32) -> i32 {
+    let drawn = width as f64 * h as f64 / w.max(1) as f64;
+    ((drawn / pitch() as f64).ceil() as i32).max(1)
+}
+
+/// A copy of `picture` that is `width` px wide on the logical page of a display at `scale`. Shrinking a
+/// screenshot costs about 14 ms, so it is done once and not on every draw.
+pub fn shrink(
+    picture: &cairo::ImageSurface,
+    width: i32,
+    scale: f64,
+) -> Option<cairo::ImageSurface> {
+    let device_w = (width as f64 * scale).round().max(1.0) as i32;
+    let factor = device_w as f64 / picture.width().max(1) as f64;
+    let device_h = (picture.height() as f64 * factor).round().max(1.0) as i32;
+    let copy = cairo::ImageSurface::create(cairo::Format::ARgb32, device_w, device_h).ok()?;
+    {
+        let cr = cairo::Context::new(&copy).ok()?;
+        cr.scale(factor, factor);
+        cr.set_source_surface(picture, 0.0, 0.0).ok()?;
+        cr.paint().ok()?;
+    }
+    copy.set_device_scale(scale, scale);
+    Some(copy)
+}
+
+/// A picture made by `shrink`, its top left corner at (x, y): one device pixel for each of its own.
+pub fn draw_image(cr: &cairo::Context, picture: &cairo::ImageSurface, x: f64, y: f64) {
+    if cr.set_source_surface(picture, x, y).is_ok() {
+        let _ = cr.paint();
+    }
+}
+
+/// A line across the page at height `y` with `label` in its middle.
+pub fn draw_separator(cr: &cairo::Context, w: f64, y: f64, label: &str) {
+    let f = FRAME as f64;
+    set_hex(cr, MARGIN_HEX);
+    cr.rectangle(f, y.round() - 1.0, w - 2.0 * f, 2.0);
+    let _ = cr.fill();
+
+    cr.select_font_face(
+        "Monaspace Krypton",
+        cairo::FontSlant::Normal,
+        cairo::FontWeight::Normal,
+    );
+    cr.set_font_size(SEPARATOR_FONT_PX);
+    let Ok(ext) = cr.text_extents(label) else {
+        return;
+    };
+    let x = ((w - ext.width()) / 2.0).round();
+    set_hex(cr, PAPER_HEX);
+    cr.rectangle(
+        x - 6.0,
+        y - SEPARATOR_FONT_PX / 2.0 - 1.0,
+        ext.width() + 12.0,
+        SEPARATOR_FONT_PX + 2.0,
+    );
+    let _ = cr.fill();
+    set_hex(cr, SEPARATOR_TEXT_HEX);
+    cr.move_to(
+        x - ext.x_bearing(),
+        y - ext.y_bearing() - ext.height() / 2.0,
+    );
+    let _ = cr.show_text(label);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn pitch_matches_the_spec_derivation() {
-        assert_eq!(pitch(), 26);
+        assert_eq!(pitch(), 29);
         // a row must hold the tallest mark plus the deepest descender with room to spare
         assert!(pitch() as f64 > (GLYPH_UP_EM + GLYPH_DOWN_EM) * FONT_PX);
     }
 
     #[test]
-    fn rules_start_at_first_baseline_and_step_by_pitch() {
-        let g = Geometry {
-            first_baseline: 30.0,
-            pitch: 26.0,
-        };
-        assert_eq!(rule_ys(&g, 0.0, 100.0), vec![30.0, 56.0, 82.0]);
+    fn a_picture_takes_whole_rows() {
+        assert_eq!(image_rows(280, 280, 29), 1);
+        assert_eq!(image_rows(280, 560, 290), 5); // 145 px drawn
+        assert_eq!(image_rows(280, 1200, 500), 5); // 116.7 px
+        assert_eq!(image_rows(560, 1200, 500), 9); // twice as wide: 233 px
+        assert_eq!(image_rows(280, 1000, 1), 1);
+    }
+
+    const G: Geometry = Geometry {
+        first_baseline: 30.0,
+        pitch: 26.0,
+    };
+
+    #[test]
+    fn an_empty_page_is_ruled_to_the_bottom() {
+        assert_eq!(rule_ys(&G, &[], 100.0), vec![30.0, 56.0, 82.0]);
+        assert_eq!(rule_ys(&G, &[(0.0, 26.0)], 100.0), vec![30.0, 56.0, 82.0]);
     }
 
     #[test]
-    fn rules_scroll_with_the_text() {
-        let g = Geometry {
-            first_baseline: 30.0,
-            pitch: 26.0,
-        };
-        // scrolled by exactly one row: row 0 slid up to y=4 and is still visible, the rest keep their place
-        assert_eq!(rule_ys(&g, 26.0, 100.0), vec![4.0, 30.0, 56.0, 82.0]);
-        // scrolled by 10px: every rule moves up 10px and the first one leaves the top
-        assert_eq!(rule_ys(&g, 10.0, 100.0), vec![20.0, 46.0, 72.0, 98.0]);
-        // scrolled far: still fills to the bottom
-        let ys = rule_ys(&g, 1000.0, 100.0);
-        assert!(ys.first().unwrap() >= &0.0 && ys.last().unwrap() > &(100.0 - 26.0));
+    fn rounding_does_not_add_up_down_the_page() {
+        // two wrapped paragraphs, each 1px taller than its two rows
+        let ys = rule_ys(&G, &[(0.0, 53.0), (53.0, 53.0), (106.0, 26.0)], 170.0);
+        assert_eq!(ys, vec![30.0, 56.0, 83.0, 109.0, 136.0, 162.0]);
     }
 
     #[test]
-    fn rules_fill_the_empty_page_to_the_bottom() {
-        let g = Geometry {
-            first_baseline: 30.0,
-            pitch: 26.0,
-        };
-        let ys = rule_ys(&g, 0.0, 432.0);
-        assert!(ys.last().unwrap() + 26.0 > 432.0);
-        assert!(ys.windows(2).all(|w| w[1] - w[0] == 26.0));
+    fn rules_follow_a_scrolled_page() {
+        // the first paragraph in view starts above the top of the page
+        assert_eq!(rule_ys(&G, &[(-52.0, 78.0)], 60.0), vec![4.0, 30.0, 56.0]);
     }
 }

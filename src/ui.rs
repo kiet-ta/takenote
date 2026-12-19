@@ -1,9 +1,10 @@
 //! The GTK side: resident application, the paper window, overlays, actions and key bindings.
 
-use crate::{edit, paper, search, store};
+use crate::{edit, merge, paper, search, store};
 use gtk::{gdk, gio, glib, pango, prelude::*};
 use gtk4 as gtk;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -24,7 +25,7 @@ window.takenote, window.takenote.background, window.takenote.csd, window.takenot
 }
 .paper-text, .paper-text text {
   background: transparent; background-color: transparent; color: @INK@; caret-color: @INK@;
-  font-family: "Monaspace Krypton", monospace; font-size: 14px; padding: 0; margin: 0;
+  font-family: "Monaspace Krypton", monospace; font-size: @FONT@px; padding: 0; margin: 0;
 }
 .paper-text text selection, .paper-text selection { background-color: @FRAME@; color: @INK@; }
 scrolledwindow.paper-scroll, scrolledwindow.paper-scroll viewport { background: transparent; background-color: transparent; }
@@ -34,7 +35,7 @@ scrolledwindow.paper-scroll overshoot.top, scrolledwindow.paper-scroll overshoot
 entry.paper-entry {
   background-color: transparent; background-image: none; color: @INK@; caret-color: @INK@;
   border: none; border-bottom: 1px solid @RULE@; border-radius: 0; box-shadow: none; outline: none;
-  min-height: 26px; padding: 0 4px; font-family: "Monaspace Krypton", monospace; font-size: 14px;
+  min-height: 26px; padding: 0 4px; font-family: "Monaspace Krypton", monospace; font-size: @FONT@px;
 }
 entry.paper-entry.flat { border-bottom: none; }
 entry.paper-entry text { color: @INK@; background: transparent; }
@@ -43,7 +44,17 @@ entry.paper-entry text selection { background-color: @FRAME@; color: @INK@; }
 list.paper-list, list.paper-list row { background: transparent; background-color: transparent; }
 list.paper-list row { min-height: 26px; padding: 0 4px; border-radius: 0; }
 list.paper-list row:selected { background-color: @SELECT@; }
-list.paper-list row label { color: @INK@; font-family: "Monaspace Krypton", monospace; font-size: 14px; }
+list.paper-list row label { color: @INK@; font-family: "Monaspace Krypton", monospace; font-size: @FONT@px; }
+list.paper-list check {
+  min-width: 12px; min-height: 12px; margin: 0 6px 0 0; padding: 0; border-radius: 0; box-shadow: none;
+  background-color: @PAPER@; background-image: none; border: 1px solid @INK@; color: @INK@;
+}
+list.paper-list check:checked { background-color: @FRAME@; }
+button.paper-button {
+  background: @FRAME@; background-image: none; border: none; border-radius: 0; box-shadow: none;
+  min-height: 26px; padding: 0 4px;
+}
+button.paper-button label { color: @INK@; font-family: "Monaspace Krypton", monospace; font-size: @FONT@px; }
 .paper-status { color: #B03A2E; font-family: "Monaspace Krypton", monospace; font-size: 11px; }
 "#;
 
@@ -52,12 +63,105 @@ struct ListItem {
     hay: String,
 }
 
+/// Sends a file to the Trash. A field so that tests do not touch the real one.
+type Discard = Box<dyn Fn(&Path) -> Result<(), String>>;
+
+fn trash(path: &Path) -> Result<(), String> {
+    gio::File::for_path(path)
+        .trash(gio::Cancellable::NONE)
+        .map_err(|e| e.to_string())
+}
+
+/// Shows a picture full size. A field so that tests do not start a browser.
+type Open = Box<dyn Fn(&Path) -> Result<(), String>>;
+
+/// The browser rather than whatever opens PNG files: the user wants the picture on a full page.
+fn open_in_browser(path: &Path) -> Result<(), String> {
+    let browser = gio::AppInfo::default_for_uri_scheme("https").ok_or("no web browser")?;
+    let uri = gio::File::for_path(path).uri();
+    browser
+        .launch_uris(&[uri.as_str()], None::<&gio::AppLaunchContext>)
+        .map_err(|e| e.to_string())
+}
+
+/// Decoded pictures of the open page, by their link path.
+/// A shrunk copy, with the width and display scale it was made for.
+type Shrunk = ((i32, u64), gtk::cairo::ImageSurface);
+
+#[derive(Default)]
+struct Pictures {
+    full: RefCell<HashMap<String, gtk::cairo::ImageSurface>>,
+    /// Copies shrunk to the size last drawn.
+    shown: RefCell<HashMap<String, Shrunk>>,
+}
+
+impl Pictures {
+    /// Pixel size of the picture, decoding it the first time. `None` if it cannot be read.
+    fn size(&self, dir: &Path, link: &str) -> Option<(i32, i32)> {
+        if !self.full.borrow().contains_key(link) {
+            let picture = surface_of(&dir.join(link))?;
+            self.full.borrow_mut().insert(link.to_string(), picture);
+        }
+        self.known(link)
+    }
+
+    fn known(&self, link: &str) -> Option<(i32, i32)> {
+        self.full
+            .borrow()
+            .get(link)
+            .map(|p| (p.width(), p.height()))
+    }
+
+    /// The copy to draw `width` px wide on a display at `scale`.
+    fn at_width(&self, link: &str, width: i32, scale: f64) -> Option<gtk::cairo::ImageSurface> {
+        let key = (width, scale.to_bits());
+        if let Some((made_for, copy)) = self.shown.borrow().get(link) {
+            if *made_for == key {
+                return Some(copy.clone());
+            }
+        }
+        let copy = paper::shrink(self.full.borrow().get(link)?, width, scale)?;
+        self.shown
+            .borrow_mut()
+            .insert(link.to_string(), (key, copy.clone()));
+        Some(copy)
+    }
+
+    fn clear(&self) {
+        self.full.borrow_mut().clear();
+        self.shown.borrow_mut().clear();
+    }
+}
+
+fn surface_of(path: &Path) -> Option<gtk::cairo::ImageSurface> {
+    let texture = gdk::Texture::from_filename(path).ok()?;
+    let (w, h) = (texture.width(), texture.height());
+    let format = gtk::cairo::Format::ARgb32;
+    let stride = format.stride_for_width(w as u32).ok()?;
+    let mut data = vec![0u8; stride as usize * h as usize];
+    // GDK's default download format is the premultiplied ARGB32 that Cairo wants
+    texture.download(&mut data, stride as usize);
+    gtk::cairo::ImageSurface::create_for_data(data, format, w, h, stride).ok()
+}
+
+/// Width of the writing area, where pictures are drawn.
+fn writing_width(view: &gtk::TextView) -> i32 {
+    let width = match view.width() {
+        // not laid out yet: what it will be in a window of the usual size
+        0 => paper::WIN_W - paper::MARGIN_X - 2 * TEXT_PAD - paper::FRAME,
+        w => w,
+    };
+    width - view.left_margin() - view.right_margin()
+}
+
 struct State {
     dir: PathBuf,
     note: store::Note,
     timer: Option<glib::SourceId>,
     items: Vec<ListItem>,
     shown: Vec<PathBuf>,
+    /// Notes ticked for merging; survives a change of the search text.
+    picked: Vec<PathBuf>,
 }
 
 struct Ui {
@@ -71,10 +175,16 @@ struct Ui {
     list_entry: gtk::Entry,
     list_box: gtk::ListBox,
     list_scroll: gtk::ScrolledWindow,
+    merge_button: gtk::Button,
+    merge_entry: gtk::Entry,
+    discard: Discard,
+    open: Open,
+    pictures: Rc<Pictures>,
+    /// Counts the pages loaded, so that a slow paste does not land on another page.
+    page: Cell<u32>,
     rename_bar: gtk::Box,
     rename_entry: gtk::Entry,
-    bold: gtk::TextTag,
-    marker: gtk::TextTag,
+    tags: Tags,
     geom: Rc<Cell<paper::Geometry>>,
     /// Line height GTK actually used, learned after the first layout (overrides the Pango estimate).
     h_learned: Cell<Option<i32>>,
@@ -110,9 +220,14 @@ fn debug() -> bool {
 
 // ---------------------------------------------------------------- text helpers
 
+/// The whole text, hidden `**` markers included: leaving them out would save the note without its bold.
+fn buffer_text(buf: &gtk::TextBuffer) -> String {
+    let (s, e) = buf.bounds();
+    buf.text(&s, &e, true).to_string()
+}
+
 fn content(ui: &Ui) -> String {
-    let (s, e) = ui.buf.bounds();
-    ui.buf.text(&s, &e, false).to_string()
+    buffer_text(&ui.buf)
 }
 
 fn set_status(ui: &Ui, msg: Option<&str>) {
@@ -126,9 +241,21 @@ fn set_status(ui: &Ui, msg: Option<&str>) {
 }
 
 fn load_text(ui: &Ui, text: &str) {
+    ui.page.set(ui.page.get().wrapping_add(1));
+    ui.pictures.clear();
+    // a picture needs a newline after it to get its room, and a line to type on
+    let ends_in_picture = text
+        .rsplit('\n')
+        .next()
+        .is_some_and(|l| store::parse_image(l).is_some());
+    let text = if ends_in_picture {
+        std::borrow::Cow::Owned(format!("{text}\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
     ui.loading.set(true);
     ui.buf.set_enable_undo(false);
-    ui.buf.set_text(text);
+    ui.buf.set_text(&text);
     ui.buf.set_enable_undo(true);
     ui.loading.set(false);
     restyle(ui);
@@ -136,27 +263,307 @@ fn load_text(ui: &Ui, text: &str) {
     ui.sw.vadjustment().set_value(0.0);
 }
 
-/// Bold text between `**` pairs, dim markers. Whole-buffer rescan: notes are short.
-fn restyle(ui: &Ui) {
-    let (s, e) = ui.buf.bounds();
-    ui.buf.remove_tag(&ui.bold, &s, &e);
-    ui.buf.remove_tag(&ui.marker, &s, &e);
-    let text = ui.buf.text(&s, &e, false);
+struct Tags {
+    bold: gtk::TextTag,
+    /// The dim `****` of a bold run that has no text yet.
+    marker: gtk::TextTag,
+    hidden: gtk::TextTag,
+    /// The text of a `--- date ---` or picture line: hidden (its newline keeps the row); the paper
+    /// draws it.
+    separator: gtk::TextTag,
+    /// Extra room under a picture line, one tag per number of rows.
+    rows: RefCell<HashMap<i32, gtk::TextTag>>,
+}
+
+fn make_tags(buf: &gtk::TextBuffer) -> Tags {
+    let tag = |name: &str, prop: &str, value: &dyn glib::value::ToValue| {
+        buf.create_tag(Some(name), &[(prop, value)])
+            .expect("new tag")
+    };
+    Tags {
+        bold: tag("bold", "weight", &700i32),
+        marker: tag("marker", "foreground", &"#A9B7BF"),
+        hidden: tag("hidden", "invisible", &true),
+        separator: tag("separator", "invisible", &true),
+        rows: RefCell::default(),
+    }
+}
+
+/// The tag that makes a picture line `rows` ruled rows tall.
+fn rows_tag(buf: &gtk::TextBuffer, tags: &Tags, rows: i32) -> gtk::TextTag {
+    tags.rows
+        .borrow_mut()
+        .entry(rows)
+        .or_insert_with(|| {
+            let below = (rows - 1) * paper::pitch();
+            buf.create_tag(None, &[("pixels-below-lines", &below)])
+                .expect("new tag")
+        })
+        .clone()
+}
+
+/// Bold the text between `**` pairs, hide the markers, blank the separator and picture lines.
+/// `rows_of` says how tall the picture of a link is, `None` if it cannot be read.
+/// Whole-buffer rescan: notes are short.
+fn style(buf: &gtk::TextBuffer, tags: &Tags, rows_of: &dyn Fn(&str) -> Option<i32>) {
+    let (s, e) = buf.bounds();
+    for tag in [&tags.bold, &tags.marker, &tags.hidden, &tags.separator] {
+        buf.remove_tag(tag, &s, &e);
+    }
+    for tag in tags.rows.borrow().values() {
+        buf.remove_tag(tag, &s, &e);
+    }
+    let text = buffer_text(buf);
     let mut base = 0usize;
     for line in text.split('\n') {
         let chars: Vec<char> = line.chars().collect();
+        if store::parse_separator(line).is_some() {
+            let end = buf.iter_at_offset((base + chars.len()) as i32);
+            buf.apply_tag(&tags.separator, &buf.iter_at_offset(base as i32), &end);
+        }
+        if let Some(link) = store::parse_image(line) {
+            let at = |o: usize| buf.iter_at_offset((base + o) as i32);
+            match rows_of(link) {
+                Some(rows) => {
+                    buf.apply_tag(&tags.separator, &at(0), &at(chars.len()));
+                    // up to and including the newline: GTK spaces a line by its first visible char
+                    let tag = rows_tag(buf, tags, rows);
+                    buf.apply_tag(&tag, &at(0), &at(chars.len() + 1));
+                }
+                // a missing picture stays readable as its link
+                None => buf.apply_tag(&tags.marker, &at(0), &at(chars.len())),
+            }
+        }
         for sp in edit::bold_spans(&chars) {
-            let at = |o: usize| ui.buf.iter_at_offset((base + o) as i32);
-            ui.buf.apply_tag(&ui.marker, &at(sp.open.0), &at(sp.open.1));
-            ui.buf
-                .apply_tag(&ui.marker, &at(sp.close.0), &at(sp.close.1));
+            let at = |o: usize| buf.iter_at_offset((base + o) as i32);
             let (a, b) = sp.inner();
+            let marker = if b > a { &tags.hidden } else { &tags.marker };
+            buf.apply_tag(marker, &at(sp.open.0), &at(sp.open.1));
+            buf.apply_tag(marker, &at(sp.close.0), &at(sp.close.1));
             if b > a {
-                ui.buf.apply_tag(&ui.bold, &at(a), &at(b));
+                buf.apply_tag(&tags.bold, &at(a), &at(b));
             }
         }
         base += chars.len() + 1;
     }
+}
+
+fn restyle(ui: &Ui) {
+    let dir = ui.st.borrow().note.dir().to_path_buf();
+    let width = writing_width(&ui.view);
+    style(&ui.buf, &ui.tags, &|link| {
+        ui.pictures
+            .size(&dir, link)
+            .map(|(w, h)| paper::image_rows(width, w, h))
+    });
+    redraw_paper(&ui.paper);
+}
+
+/// The paper follows the text: rules, separators and pictures sit where their rows are.
+/// Draw again once the new layout exists.
+fn redraw_paper(paper: &gtk::DrawingArea) {
+    paper.queue_draw();
+    let paper = paper.clone();
+    glib::idle_add_local_once(move || paper.queue_draw());
+}
+
+/// (top, height), in view coordinates, of the paragraphs from the first one in view to `bottom`.
+fn visible_paragraphs(view: &gtk::TextView, bottom: f64) -> Vec<(f64, f64)> {
+    let buf = view.buffer();
+    let (first, _) = view.line_at_y(view.visible_rect().y());
+    let mut paragraphs = Vec::new();
+    for line in first.line()..buf.line_count() {
+        let Some(start) = buf.iter_at_line(line) else {
+            break;
+        };
+        let (y, height) = view.line_yrange(&start);
+        let (_, top) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, y);
+        if top as f64 > bottom {
+            break;
+        }
+        paragraphs.push((top as f64, height as f64));
+    }
+    paragraphs
+}
+
+fn draw_separators(cr: &gtk::cairo::Context, view: &gtk::TextView, width: f64) {
+    let buf = view.buffer();
+    let year = current_year();
+    for (line, text) in buffer_text(&buf).split('\n').enumerate() {
+        let Some(stamp) = store::parse_separator(text) else {
+            continue;
+        };
+        let Some(start) = buf.iter_at_line(line as i32) else {
+            continue;
+        };
+        let (y, height) = view.line_yrange(&start);
+        let (_, top) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, y);
+        let middle = (paper::FRAME + top) as f64 + height as f64 / 2.0;
+        paper::draw_separator(cr, width, middle, &search::label(stamp, year));
+    }
+}
+
+fn draw_pictures(
+    cr: &gtk::cairo::Context,
+    view: &gtk::TextView,
+    paper_area: &gtk::DrawingArea,
+    pictures: &Pictures,
+) {
+    let buf = view.buffer();
+    let width = writing_width(view);
+    let scale = paper_area
+        .native()
+        .and_then(|n| n.surface())
+        .map_or(1.0, |s| s.scale());
+    for (line, text) in buffer_text(&buf).split('\n').enumerate() {
+        let Some(link) = store::parse_image(text) else {
+            continue;
+        };
+        let (Some(picture), Some(start)) = (
+            pictures.at_width(link, width, scale),
+            buf.iter_at_line(line as i32),
+        ) else {
+            continue;
+        };
+        let (y, _) = view.line_yrange(&start);
+        let (_, top) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, y);
+        let corner = gtk::graphene::Point::new(view.left_margin() as f32, top as f32);
+        let Some(at) = view.compute_point(paper_area, &corner) else {
+            continue;
+        };
+        paper::draw_image(cr, &picture, at.x() as f64, at.y() as f64);
+    }
+}
+
+/// The picture under a point of the text view, if any.
+fn picture_at(view: &gtk::TextView, pictures: &Pictures, x: f64, y: f64) -> Option<String> {
+    let (bx, by) = view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+    let (start, top) = view.line_at_y(by);
+    let mut end = start;
+    if !end.ends_line() {
+        end.forward_to_line_end();
+    }
+    let line = view.buffer().text(&start, &end, true);
+    let link = store::parse_image(&line)?;
+    let (w, h) = pictures.known(link)?;
+    let width = writing_width(view);
+    let drawn = width as f64 * h as f64 / w.max(1) as f64;
+    let left = view.left_margin();
+    (bx >= left && bx < left + width && by >= top && ((by - top) as f64) < drawn)
+        .then(|| link.to_string())
+}
+
+/// Double-click a picture to see it full size. Presses on a picture are kept from the text view,
+/// which would move the cursor and could scroll the picture away before the second click.
+fn install_picture_opening(ui: &Rc<Ui>) {
+    let click = gtk::GestureClick::new();
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let u = ui.clone();
+    click.connect_pressed(move |g, presses, x, y| {
+        let Some(link) = picture_at(&u.view, &u.pictures, x, y) else {
+            return;
+        };
+        g.set_state(gtk::EventSequenceState::Claimed);
+        if presses == 2 {
+            let path = u.st.borrow().note.dir().join(link);
+            if let Err(e) = (u.open)(&path) {
+                eprintln!("takenote: cannot show {}: {e}", path.display());
+                set_status(&u, Some("Không mở được ảnh"));
+            }
+        }
+    });
+    ui.view.add_controller(click);
+}
+
+/// An image on the clipboard with no plain text beside it: that is what `Ctrl+V` files as a picture.
+fn offers_only_image(formats: &gdk::ContentFormats) -> bool {
+    let all = formats.clone().union_deserialize_types();
+    all.contains_type(gdk::Texture::static_type()) && !all.contains_type(glib::types::Type::STRING)
+}
+
+/// Writes the picture as a new PNG in `dir` and returns its name. No spaces, so that other
+/// Markdown readers can follow the link.
+fn save_picture(dir: &Path, texture: &gdk::Texture) -> std::io::Result<String> {
+    std::fs::create_dir_all(dir)?;
+    let stamp = glib::DateTime::now_local()
+        .ok()
+        .and_then(|d| d.format("%Y%m%d-%H%M%S").ok())
+        .map_or_else(|| "picture".to_string(), |s| s.to_string());
+    let mut name = format!("{stamp}.png");
+    let mut n = 1;
+    while dir.join(&name).exists() {
+        n += 1;
+        name = format!("{stamp}-{n}.png");
+    }
+    let tmp = dir.join(format!(".{name}.tmp"));
+    let written = texture
+        .save_to_png(&tmp)
+        .map_err(std::io::Error::other)
+        .and_then(|()| std::fs::rename(&tmp, dir.join(&name)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map(|()| name)
+}
+
+/// Files the picture and puts its link on a line of its own at `mark`, with a line to type on below.
+fn insert_image(ui: &Ui, texture: &gdk::Texture, mark: &gtk::TextMark) {
+    let dir = ui.st.borrow().note.dir().join("images");
+    let name = match save_picture(&dir, texture) {
+        Ok(name) => name,
+        Err(e) => {
+            eprintln!("takenote: cannot save the picture: {e}");
+            set_status(ui, Some("Không lưu được ảnh"));
+            return;
+        }
+    };
+    let mut at = ui.buf.iter_at_mark(mark);
+    let lead = if at.starts_line() { "" } else { "\n" };
+    ui.buf.begin_user_action();
+    ui.buf
+        .insert(&mut at, &format!("{lead}{}\n", store::image_link(&name)));
+    ui.buf.end_user_action();
+    ui.buf.place_cursor(&at);
+    ui.view.scroll_mark_onscreen(&ui.buf.get_insert());
+}
+
+fn paste_picture(ui: &Rc<Ui>, view: &gtk::TextView) {
+    let clipboard = view.clipboard();
+    if !offers_only_image(&clipboard.formats()) {
+        return;
+    }
+    view.stop_signal_emission_by_name("paste-clipboard");
+    ui.buf.delete_selection(true, true);
+    // the cursor may move while the image is read
+    let mark = ui
+        .buf
+        .create_mark(None, &ui.buf.iter_at_mark(&ui.buf.get_insert()), false);
+    let (u, page) = (ui.clone(), ui.page.get());
+    clipboard.read_texture_async(gio::Cancellable::NONE, move |read| {
+        if u.page.get() == page {
+            match read {
+                Ok(Some(texture)) => insert_image(&u, &texture, &mark),
+                _ => set_status(&u, Some("Không dán được ảnh")),
+            }
+        }
+        u.buf.delete_mark(&mark);
+    });
+}
+
+/// Typing, arrows and clicks never leave the cursor on a separator or picture line.
+fn install_separator_skip(buf: &gtk::TextBuffer) {
+    let last = Cell::new(0);
+    buf.connect_cursor_position_notify(move |buf| {
+        let pos = buf.cursor_position();
+        if !buf.has_selection() {
+            let chars: Vec<char> = buffer_text(buf).chars().collect();
+            if let Some(to) = edit::off_block(&chars, pos as usize, pos >= last.get()) {
+                buf.place_cursor(&buf.iter_at_offset(to as i32));
+                return;
+            }
+        }
+        last.set(pos);
+    });
 }
 
 fn sel_offsets(ui: &Ui) -> (usize, usize) {
@@ -169,7 +576,10 @@ fn sel_offsets(ui: &Ui) -> (usize, usize) {
 }
 
 fn apply_replace(ui: &Ui, r: &edit::Replace) {
-    let buf = &ui.buf;
+    replace_text(&ui.view, &ui.buf, r);
+}
+
+fn replace_text(view: &gtk::TextView, buf: &gtk::TextBuffer, r: &edit::Replace) {
     buf.begin_user_action();
     let mut s = buf.iter_at_offset(r.start as i32);
     let mut e = buf.iter_at_offset(r.end as i32);
@@ -181,7 +591,97 @@ fn apply_replace(ui: &Ui, r: &edit::Replace) {
         &buf.iter_at_offset(r.sel.1 as i32),
         &buf.iter_at_offset(r.sel.0 as i32),
     );
-    ui.view.scroll_mark_onscreen(&buf.get_insert());
+    view.scroll_mark_onscreen(&buf.get_insert());
+}
+
+// ---------------------------------------------------------------- hidden markers
+
+fn selected(buf: &gtk::TextBuffer) -> Option<(usize, usize)> {
+    buf.selection_bounds()
+        .map(|(s, e)| (s.offset() as usize, e.offset() as usize))
+}
+
+/// Runs before the text view's own deletion and replaces it when a hidden marker is in the way.
+fn guard_delete(view: &gtk::TextView, signal: &str, forward: bool, word: bool) {
+    let buf = view.buffer();
+    let chars: Vec<char> = buffer_text(&buf).chars().collect();
+    if !edit::needs_guard(&chars) {
+        return;
+    }
+    let cursor = buf.iter_at_mark(&buf.get_insert());
+    let r = if let Some((s, e)) = selected(&buf) {
+        edit::delete_range(&chars, s, e)
+    } else if word {
+        let mut to = cursor;
+        if forward {
+            to.forward_visible_word_end();
+        } else {
+            to.backward_visible_word_start();
+        }
+        let (a, b) = (cursor.offset() as usize, to.offset() as usize);
+        // always our own range: the view's word range may reach into a hidden marker
+        Some(edit::delete_range(&chars, a, b).unwrap_or(edit::Replace {
+            start: a.min(b),
+            end: a.max(b),
+            text: String::new(),
+            sel: (a.min(b), a.min(b)),
+        }))
+    } else {
+        edit::delete_char(&chars, cursor.offset() as usize, forward)
+    };
+    if let Some(r) = r {
+        view.stop_signal_emission_by_name(signal);
+        replace_text(view, &buf, &r);
+    }
+}
+
+/// Before typing or pasting replaces a selection: delete it here if the view's own deletion would
+/// take only one marker of a hidden pair.
+fn clear_selection_safely(view: &gtk::TextView) {
+    let buf = view.buffer();
+    let chars: Vec<char> = buffer_text(&buf).chars().collect();
+    if let Some(r) = selected(&buf).and_then(|(s, e)| edit::delete_range(&chars, s, e)) {
+        replace_text(view, &buf, &r);
+    }
+}
+
+/// Backspace, Delete, word delete, cut, typing over and pasting over must not eat half of a hidden pair.
+fn install_marker_guards(view: &gtk::TextView) {
+    view.connect_backspace(|v| guard_delete(v, "backspace", false, false));
+    view.connect_delete_from_cursor(|v, kind, count| match kind {
+        gtk::DeleteType::Chars => guard_delete(v, "delete-from-cursor", count > 0, false),
+        gtk::DeleteType::WordEnds => guard_delete(v, "delete-from-cursor", count > 0, true),
+        _ => {}
+    });
+    view.connect_cut_clipboard(|v| {
+        let buf = v.buffer();
+        let chars: Vec<char> = buffer_text(&buf).chars().collect();
+        let Some(r) = selected(&buf).and_then(|(s, e)| edit::delete_range(&chars, s, e)) else {
+            return;
+        };
+        v.stop_signal_emission_by_name("cut-clipboard");
+        buf.copy_clipboard(&v.clipboard());
+        replace_text(v, &buf, &r);
+    });
+    view.connect_paste_clipboard(clear_selection_safely);
+    // Capture phase: before the input method turns the key into text.
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = view.downgrade();
+    keys.connect_key_pressed(move |_, key, _, state| {
+        let shortcut = state.intersects(
+            gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK,
+        );
+        let types_text = key.to_unicode().is_some_and(|c| !c.is_control())
+            || matches!(key, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::Tab);
+        if let Some(view) = weak.upgrade().filter(|_| types_text && !shortcut) {
+            clear_selection_safely(&view);
+        }
+        glib::Propagation::Proceed
+    });
+    view.add_controller(keys);
 }
 
 // ---------------------------------------------------------------- paper metrics
@@ -272,26 +772,53 @@ fn schedule_save(ui: &Rc<Ui>) {
 // ---------------------------------------------------------------- pages and window
 
 fn close_overlays(ui: &Ui) -> bool {
-    let any = ui.list_panel.is_visible() || ui.rename_bar.is_visible();
+    let any = ui.list_panel.get_visible() || ui.rename_bar.get_visible();
     ui.list_panel.set_visible(false);
     ui.rename_bar.set_visible(false);
     any
 }
 
 fn overlay_open(ui: &Ui) -> bool {
-    ui.list_panel.is_visible() || ui.rename_bar.is_visible()
+    ui.list_panel.get_visible() || ui.rename_bar.get_visible()
 }
 
 fn new_page(ui: &Rc<Ui>) -> bool {
     if !flush(ui) {
         return false;
     }
+    blank_page(ui);
+    true
+}
+
+/// An empty page dated now. The page before it is not saved here: the caller has done that.
+fn blank_page(ui: &Rc<Ui>) {
     close_overlays(ui);
     let dir = ui.st.borrow().dir.clone();
     ui.st.borrow_mut().note = store::Note::blank(dir, now_stamp());
     load_text(ui, "");
     ui.view.grab_focus();
-    true
+}
+
+/// Brings the page that was left on screen up to date before it is shown again. Its file may have
+/// been edited, renamed or trashed while the note was hidden, and saving the old text over that
+/// would undo it. A page with nothing on it just gets the current time.
+fn refresh_page(ui: &Rc<Ui>) {
+    let path = ui.st.borrow().note.path().map(Path::to_path_buf);
+    let Some(path) = path else {
+        if content(ui).trim().is_empty() {
+            blank_page(ui);
+        }
+        return;
+    };
+    match store::Note::open(&path) {
+        Ok((note, text)) if text != content(ui) => {
+            ui.st.borrow_mut().note = note;
+            load_text(ui, &text);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => blank_page(ui),
+        // unchanged: keep the cursor, the scroll position and the undo history
+        _ => {}
+    }
 }
 
 fn open_path(ui: &Rc<Ui>, path: &Path) -> bool {
@@ -331,19 +858,22 @@ fn present(ui: &Rc<Ui>) {
     }
 }
 
-fn hide(ui: &Rc<Ui>) {
-    if flush(ui) {
-        close_overlays(ui);
-        ui.win.set_visible(false);
+/// Saves and hides. Stays on screen, and says so, if the note cannot be saved.
+fn hide(ui: &Rc<Ui>) -> bool {
+    if !flush(ui) {
+        return false;
     }
+    close_overlays(ui);
+    ui.win.set_visible(false);
+    true
 }
 
-/// `takenote` with no arguments: hidden -> new page; visible and focused -> hide; visible elsewhere -> focus.
+/// `takenote` with no arguments: hidden -> show the same page; visible and focused -> hide; visible
+/// elsewhere -> focus. Only `Esc` (and `Ctrl+N`) start a new page.
 fn toggle(ui: &Rc<Ui>) {
     if !ui.win.is_visible() {
-        if new_page(ui) {
-            present(ui);
-        }
+        refresh_page(ui);
+        present(ui);
     } else if ui.win.is_active() {
         hide(ui);
     } else {
@@ -359,6 +889,13 @@ fn act_bold(ui: &Rc<Ui>) {
     }
     let chars: Vec<char> = content(ui).chars().collect();
     let (a, b) = sel_offsets(ui);
+    let (from, to) = (a.min(b), a.max(b));
+    if edit::block_lines(&chars)
+        .iter()
+        .any(|&(s, e)| from <= e && to >= s)
+    {
+        return; // bold markers around a separator would break it
+    }
     apply_replace(ui, &edit::toggle_bold(&chars, a, b));
 }
 
@@ -388,14 +925,98 @@ fn act_redo(ui: &Rc<Ui>) {
 }
 
 fn on_escape(ui: &Rc<Ui>) {
-    if close_overlays(ui) {
+    if ui.list_panel.get_visible() && ui.merge_entry.get_visible() {
+        // cancel naming only: the list and its ticks stay
+        ui.merge_entry.set_visible(false);
+        sync_merge_bar(ui);
+        ui.list_entry.grab_focus();
+    } else if close_overlays(ui) {
         ui.view.grab_focus();
-    } else {
-        hide(ui);
+    } else if hide(ui) {
+        // Esc finishes the note: the next show starts a new one
+        blank_page(ui);
     }
 }
 
-fn populate(ui: &Ui, query: &str) {
+fn pick(ui: &Rc<Ui>, path: &Path, on: bool) {
+    {
+        let mut st = ui.st.borrow_mut();
+        st.picked.retain(|p| p != path);
+        if on {
+            st.picked.push(path.to_path_buf());
+        }
+    }
+    sync_merge_bar(ui);
+}
+
+/// The button shows once two notes are ticked; the name box takes its place while naming.
+fn sync_merge_bar(ui: &Ui) {
+    let n = ui.st.borrow().picked.len();
+    ui.merge_button.set_label(&format!("Gộp ({n})"));
+    if n < 2 {
+        ui.merge_entry.set_visible(false);
+    }
+    ui.merge_button
+        .set_visible(n >= 2 && !ui.merge_entry.get_visible());
+}
+
+fn ask_merge_name(ui: &Rc<Ui>) {
+    let titles: Vec<String> = {
+        let st = ui.st.borrow();
+        st.items
+            .iter()
+            .filter(|it| st.picked.contains(&it.info.path))
+            .map(|it| it.info.title.clone())
+            .collect()
+    };
+    ui.merge_entry.set_text(&merge::common_name(&titles));
+    ui.merge_entry.set_visible(true);
+    sync_merge_bar(ui);
+    ui.merge_entry.grab_focus();
+    ui.merge_entry.select_region(0, -1);
+}
+
+fn do_merge(ui: &Rc<Ui>) {
+    let name = ui.merge_entry.text().to_string();
+    if store::sanitize_title(&name).is_empty() {
+        set_status(ui, Some("Cần đặt tên"));
+        return;
+    }
+    // Save first: the open page may be one of the notes being merged.
+    if !flush(ui) {
+        return;
+    }
+    let (dir, picked) = {
+        let st = ui.st.borrow();
+        (st.dir.clone(), st.picked.clone())
+    };
+    let merged = merge::merge(&dir, &name, &picked, &now_stamp(), &ui.discard)
+        .and_then(|m| Ok((store::Note::open(&m.path)?, m.kept)));
+    match merged {
+        Ok(((note, text), kept)) => {
+            // Not `open_path`: saving the old page again would bring a trashed note back.
+            ui.st.borrow_mut().note = note;
+            ui.st.borrow_mut().picked.clear();
+            close_overlays(ui);
+            load_text(ui, &text);
+            ui.view.grab_focus();
+            if kept.is_empty() {
+                set_status(ui, None);
+            } else {
+                set_status(
+                    ui,
+                    Some(&format!("Còn {} ghi chú cũ chưa bỏ được", kept.len())),
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("takenote: merge failed: {e}");
+            set_status(ui, Some("Không gộp được"));
+        }
+    }
+}
+
+fn populate(ui: &Rc<Ui>, query: &str) {
     while let Some(c) = ui.list_box.first_child() {
         ui.list_box.remove(&c);
     }
@@ -413,9 +1034,32 @@ fn populate(ui: &Ui, query: &str) {
             let lab = gtk::Label::builder()
                 .label(text)
                 .xalign(0.0)
+                .hexpand(true)
                 .ellipsize(pango::EllipsizeMode::End)
                 .build();
-            ui.list_box.append(&lab);
+            // Only a click on the text opens the note, so ticking the box never does.
+            let click = gtk::GestureClick::new();
+            let (weak, path) = (Rc::downgrade(ui), it.info.path.clone());
+            click.connect_released(move |_, _, _, _| {
+                if let Some(ui) = weak.upgrade() {
+                    open_path(&ui, &path);
+                }
+            });
+            lab.add_controller(click);
+            let tick = gtk::CheckButton::builder()
+                .active(st.picked.contains(&it.info.path))
+                .focus_on_click(false)
+                .build();
+            let (weak, path) = (Rc::downgrade(ui), it.info.path.clone());
+            tick.connect_toggled(move |t| {
+                if let Some(ui) = weak.upgrade() {
+                    pick(&ui, &path, t.is_active());
+                }
+            });
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            row.append(&tick);
+            row.append(&lab);
+            ui.list_box.append(&row);
             shown.push(it.info.path.clone());
         }
     }
@@ -455,7 +1099,7 @@ fn open_row(ui: &Rc<Ui>, index: i32) {
 }
 
 fn show_list(ui: &Rc<Ui>) {
-    if ui.list_panel.is_visible() {
+    if ui.list_panel.get_visible() {
         on_escape(ui);
         return;
     }
@@ -472,6 +1116,9 @@ fn show_list(ui: &Rc<Ui>) {
         })
         .collect();
     ui.st.borrow_mut().items = items;
+    ui.st.borrow_mut().picked.clear();
+    ui.merge_entry.set_visible(false);
+    sync_merge_bar(ui);
     ui.list_entry.set_text("");
     populate(ui, "");
     ui.list_panel.set_visible(true);
@@ -479,7 +1126,7 @@ fn show_list(ui: &Rc<Ui>) {
 }
 
 fn show_rename(ui: &Rc<Ui>) {
-    if ui.rename_bar.is_visible() {
+    if ui.rename_bar.get_visible() {
         on_escape(ui);
         return;
     }
@@ -523,7 +1170,8 @@ fn install_css() {
         .replace("@FRAME@", &hex(paper::FRAME_HEX))
         .replace("@PAPER@", &hex(paper::PAPER_HEX))
         .replace("@RULE@", &hex(paper::RULE_HEX))
-        .replace("@SELECT@", SELECT_HEX);
+        .replace("@SELECT@", SELECT_HEX)
+        .replace("@FONT@", &paper::FONT_PX.to_string());
     let provider = gtk::CssProvider::new();
     provider.load_from_string(&css);
     if let Some(display) = gdk::Display::default() {
@@ -541,16 +1189,11 @@ fn paper_entry(placeholder: &str) -> gtk::Entry {
     e
 }
 
-fn build(app: &gtk::Application) -> Rc<Ui> {
+fn build(app: &gtk::Application, dir: PathBuf, discard: Discard, open: Open) -> Rc<Ui> {
     install_css();
 
     let buf = gtk::TextBuffer::new(None);
-    let bold = buf
-        .create_tag(Some("bold"), &[("weight", &700i32)])
-        .expect("bold tag");
-    let marker = buf
-        .create_tag(Some("marker"), &[("foreground", &"#A9B7BF")])
-        .expect("marker tag");
+    let tags = make_tags(&buf);
 
     let view = gtk::TextView::builder()
         .buffer(&buf)
@@ -561,6 +1204,7 @@ fn build(app: &gtk::Application) -> Rc<Ui> {
         .bottom_margin(paper::pitch())
         .build();
     view.add_css_class("paper-text");
+    install_marker_guards(&view);
 
     let sw = gtk::ScrolledWindow::builder()
         .child(&view)
@@ -577,19 +1221,36 @@ fn build(app: &gtk::Application) -> Rc<Ui> {
         first_baseline: (paper::FRAME + paper::pitch()) as f64,
         pitch: paper::pitch() as f64,
     }));
+    install_separator_skip(&buf);
     let paper_area = gtk::DrawingArea::builder()
         .hexpand(true)
         .vexpand(true)
         .build();
+    let pictures = Rc::new(Pictures::default());
+    // Bare paper (the margin and the edges) is a handle for moving the note.
+    paper_area.set_cursor_from_name(Some("grab"));
     {
         let g = geom.clone();
-        let adj = sw.vadjustment();
-        paper_area.set_draw_func(move |_, cr, w, h| {
-            paper::draw(cr, w as f64, h as f64, &g.get(), adj.value())
+        let text = view.downgrade();
+        let shown = pictures.clone();
+        paper_area.set_draw_func(move |area, cr, w, h| {
+            let view = text.upgrade();
+            let paragraphs = view
+                .as_ref()
+                .map(|v| visible_paragraphs(v, h as f64))
+                .unwrap_or_default();
+            paper::draw(cr, w as f64, h as f64, &g.get(), &paragraphs);
+            if let Some(view) = view {
+                draw_separators(cr, &view, w as f64);
+                draw_pictures(cr, &view, area, &shown);
+            }
         });
         let pa = paper_area.clone();
         sw.vadjustment()
             .connect_value_changed(move |_| pa.queue_draw());
+        // line positions of a long note are only final once GTK has measured it
+        let pa = paper_area.clone();
+        sw.vadjustment().connect_changed(move |_| pa.queue_draw());
     }
 
     let list_entry = paper_entry("Tìm theo ngày, tiêu đề, nội dung");
@@ -617,6 +1278,15 @@ fn build(app: &gtk::Application) -> Rc<Ui> {
     list_panel.add_css_class("paper-panel");
     list_panel.append(&list_entry);
     list_panel.append(&list_scroll);
+    let merge_button = gtk::Button::builder()
+        .focus_on_click(false)
+        .visible(false)
+        .build();
+    merge_button.add_css_class("paper-button");
+    let merge_entry = paper_entry("Đặt tên cho ghi chú lớn");
+    merge_entry.set_visible(false);
+    list_panel.append(&merge_button);
+    list_panel.append(&merge_entry);
 
     let rename_entry = paper_entry("Đặt tên (để trống: theo dòng đầu)");
     rename_entry.set_hexpand(true);
@@ -658,7 +1328,6 @@ fn build(app: &gtk::Application) -> Rc<Ui> {
         .build();
     win.add_css_class("takenote");
 
-    let dir = notes_dir();
     let ui = Rc::new(Ui {
         win,
         buf,
@@ -670,10 +1339,15 @@ fn build(app: &gtk::Application) -> Rc<Ui> {
         list_entry,
         list_box,
         list_scroll,
+        merge_button,
+        merge_entry,
+        discard,
+        open,
+        pictures,
+        page: Cell::new(0),
         rename_bar,
         rename_entry,
-        bold,
-        marker,
+        tags,
         geom,
         h_learned: Cell::new(None),
         loading: Cell::new(false),
@@ -684,6 +1358,7 @@ fn build(app: &gtk::Application) -> Rc<Ui> {
             timer: None,
             items: Vec::new(),
             shown: Vec::new(),
+            picked: Vec::new(),
         }),
     });
 
@@ -734,8 +1409,9 @@ fn build(app: &gtk::Application) -> Rc<Ui> {
         });
         ui.list_entry.add_controller(keys);
         let u = ui.clone();
-        ui.list_box
-            .connect_row_activated(move |_, row| open_row(&u, row.index()));
+        ui.merge_button.connect_clicked(move |_| ask_merge_name(&u));
+        let u = ui.clone();
+        ui.merge_entry.connect_activate(move |_| do_merge(&u));
     }
     {
         let u = ui.clone();
@@ -748,7 +1424,7 @@ fn build(app: &gtk::Application) -> Rc<Ui> {
         let track = |u: &Rc<Ui>, preedit: &str| u.composing.set(!preedit.is_empty());
         let u = ui.clone();
         ui.view.connect_preedit_changed(move |_, p| track(&u, p));
-        for entry in [&ui.list_entry, &ui.rename_entry] {
+        for entry in [&ui.list_entry, &ui.rename_entry, &ui.merge_entry] {
             if let Some(text) = entry
                 .delegate()
                 .and_then(|d| d.downcast::<gtk::Text>().ok())
@@ -771,26 +1447,71 @@ fn build(app: &gtk::Application) -> Rc<Ui> {
         ui.win.add_controller(esc);
     }
 
-    install_drag_to_move(&ui.win);
+    install_drag_to_move(&ui.win, &ui.view);
+    install_picture_opening(&ui);
+    {
+        let u = ui.clone();
+        ui.view
+            .connect_paste_clipboard(move |view| paste_picture(&u, view));
+        // pictures follow the width of the note; restyle after GTK has finished this layout
+        let u = ui.clone();
+        ui.paper.connect_resize(move |_, _, _| {
+            let u = u.clone();
+            glib::idle_add_local_once(move || restyle(&u));
+        });
+    }
     register_actions(app, &ui);
     ui
 }
 
-/// Press and drag anywhere on the note moves it, no compositor modifier needed. The text view would
-/// otherwise take the drag as a mouse selection, so this gesture runs in the capture phase and claims
-/// the pointer once it passes GTK's drag threshold; a plain click still places the cursor.
-/// Shift+drag is left to the text view, which selects from the cursor to the pointer.
-fn install_drag_to_move(win: &gtk::ApplicationWindow) {
+/// Whether the point (view coordinates) is on the empty paper under the last line of text.
+fn below_text(view: &gtk::TextView, x: f64, y: f64) -> bool {
+    let (_, buffer_y) =
+        view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+    let (line_y, height) = view.line_yrange(&view.buffer().end_iter());
+    buffer_y >= line_y + height
+}
+
+/// Whether a drag starting at (x, y) of the window moves the note. On the lines of text and in the
+/// input boxes a drag selects; the margin and the empty paper are the handle.
+fn drag_moves(win: &gtk::ApplicationWindow, view: &gtk::TextView, x: f64, y: f64) -> bool {
+    let Some(hit) = win.pick(x, y, gtk::PickFlags::DEFAULT) else {
+        return true;
+    };
+    // an ancestor check: over an empty box the pointer is on its placeholder label
+    if hit.ancestor(gtk::Entry::static_type()).is_some() {
+        return false;
+    }
+    if !(hit == *view.upcast_ref::<gtk::Widget>() || hit.is_ancestor(view)) {
+        return true;
+    }
+    win.compute_point(view, &gtk::graphene::Point::new(x as f32, y as f32))
+        .is_none_or(|p| below_text(view, p.x() as f64, p.y() as f64))
+}
+
+/// Press and drag on the margin or the empty paper moves the note, no compositor modifier needed.
+/// The gesture runs in the capture phase and claims the pointer once it passes GTK's drag threshold,
+/// so a plain click still reaches what is under it. `Shift`+drag never moves the note.
+fn install_drag_to_move(win: &gtk::ApplicationWindow, view: &gtk::TextView) {
     let drag = gtk::GestureDrag::new();
     drag.set_button(gdk::BUTTON_PRIMARY);
     drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let (weak, text) = (win.downgrade(), view.downgrade());
+    drag.connect_drag_begin(move |g, x, y| {
+        let (Some(win), Some(view)) = (weak.upgrade(), text.upgrade()) else {
+            return;
+        };
+        if g.current_event_state()
+            .contains(gdk::ModifierType::SHIFT_MASK)
+            || !drag_moves(&win, &view, x, y)
+        {
+            g.set_state(gtk::EventSequenceState::Denied);
+        }
+    });
     let weak = win.downgrade();
     drag.connect_drag_update(move |g, dx, dy| {
         let Some(win) = weak.upgrade() else { return };
-        if !win.drag_check_threshold(0, 0, dx as i32, dy as i32)
-            || g.current_event_state()
-                .contains(gdk::ModifierType::SHIFT_MASK)
-        {
+        if !win.drag_check_threshold(0, 0, dx as i32, dy as i32) {
             return;
         }
         let (Some((x, y)), Some(device), Some(surface)) =
@@ -809,6 +1530,21 @@ fn install_drag_to_move(win: &gtk::ApplicationWindow) {
         g.reset();
     });
     win.add_controller(drag);
+
+    // A hand over the empty paper, the text cursor over the lines.
+    let motion = gtk::EventControllerMotion::new();
+    let text = view.downgrade();
+    motion.connect_motion(move |_, x, y| {
+        if let Some(view) = text.upgrade() {
+            let name = if below_text(&view, x, y) {
+                "grab"
+            } else {
+                "text"
+            };
+            view.set_cursor_from_name(Some(name));
+        }
+    });
+    view.add_controller(motion);
 }
 
 fn register_actions(app: &gtk::Application, ui: &Rc<Ui>) {
@@ -874,7 +1610,7 @@ pub fn run() -> glib::ExitCode {
         app.connect_startup(move |app| {
             // Stay alive with no window showing; the window is built once and hidden.
             std::mem::forget(app.hold());
-            let ui = build(app);
+            let ui = build(app, notes_dir(), Box::new(trash), Box::new(open_in_browser));
             let _ = cell.set(ui);
         });
     }
@@ -886,4 +1622,281 @@ pub fn run() -> glib::ExitCode {
         });
     }
     app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // One GTK test function: GTK must stay on one thread. Skipped where there is no display (CI).
+    #[test]
+    fn gtk_behaviour() {
+        if gtk::init().is_err() {
+            eprintln!("no display: skipped");
+            return;
+        }
+        hidden_markers_stay_in_the_file_and_stay_paired();
+        separators_hold_together();
+        ticked_notes_are_merged_through_the_list();
+        a_pasted_picture_is_filed_and_deleted_whole();
+        the_page_stays_until_escape();
+    }
+
+    fn the_page_stays_until_escape() {
+        let dir = std::env::temp_dir().join(format!("takenote-page-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = gtk::Application::builder()
+            .application_id("io.github.kiet-ta.takenote.Pages")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let ui = build(
+            &app,
+            dir.clone(),
+            Box::new(|_| Ok(())),
+            Box::new(|_| Ok(())),
+        );
+        // hidden with the toggle key: the same page comes back
+        ui.buf.insert_at_cursor("giữ lại");
+        assert!(hide(&ui));
+        refresh_page(&ui);
+        assert_eq!(content(&ui), "giữ lại");
+
+        // edited elsewhere while hidden: the file wins
+        let file = store::list(&dir)[0].path.clone();
+        std::fs::write(&file, "sửa ở ngoài").unwrap();
+        refresh_page(&ui);
+        assert_eq!(content(&ui), "sửa ở ngoài");
+
+        // Esc saves, and the next show is a blank page
+        on_escape(&ui);
+        refresh_page(&ui);
+        assert_eq!(content(&ui), "");
+        assert_eq!(store::list(&dir).len(), 1);
+
+        // trashed while hidden: hiding and showing must not bring it back
+        let file = store::list(&dir)[0].path.clone();
+        assert!(open_path(&ui, &file));
+        assert!(hide(&ui));
+        std::fs::remove_file(&file).unwrap();
+        refresh_page(&ui);
+        assert_eq!(content(&ui), "");
+        assert!(hide(&ui));
+        assert!(store::list(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn a_pasted_picture_is_filed_and_deleted_whole() {
+        let only = |types: &[&str]| offers_only_image(&gdk::ContentFormats::new(types));
+        assert!(only(&["image/png"]));
+        assert!(only(&["image/png", "text/html"])); // "copy image" in a browser
+        assert!(!only(&["image/png", "text/plain;charset=utf-8"]));
+        assert!(!only(&["text/plain;charset=utf-8"]));
+
+        let dir = std::env::temp_dir().join(format!("takenote-picture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = gtk::Application::builder()
+            .application_id("io.github.kiet-ta.takenote.Pictures")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let ui = build(
+            &app,
+            dir.clone(),
+            Box::new(|_| Ok(())),
+            Box::new(|_| Ok(())),
+        );
+        // 560x290 px: 145 px tall in the 280 px writing width, so 5 rows
+        let (w, h) = (560, 290);
+        let pixels = gtk::glib::Bytes::from_owned(vec![200u8; w * h * 4]);
+        let texture = gdk::MemoryTexture::new(
+            w as i32,
+            h as i32,
+            gdk::MemoryFormat::R8g8b8a8,
+            &pixels,
+            w * 4,
+        );
+        load_text(&ui, "trước");
+        let end = ui.buf.end_iter();
+        ui.buf.place_cursor(&end);
+        let mark = ui.buf.create_mark(None, &end, false);
+        insert_image(&ui, texture.upcast_ref(), &mark);
+
+        let saved: Vec<PathBuf> = std::fs::read_dir(dir.join("images"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(saved.len(), 1);
+        let name = saved[0].file_name().unwrap().to_string_lossy().into_owned();
+        let with_picture = format!("trước\n{}\n", store::image_link(&name));
+        assert_eq!(content(&ui), with_picture);
+        assert_eq!(
+            ui.buf.cursor_position(),
+            with_picture.chars().count() as i32
+        );
+        let newline = ui
+            .buf
+            .iter_at_offset(with_picture.chars().count() as i32 - 1);
+        let room = newline.tags().iter().map(|t| t.pixels_below_lines()).max();
+        assert_eq!(room, Some(4 * paper::pitch()));
+
+        ui.view.emit_by_name::<()>("backspace", &[]);
+        assert_eq!(content(&ui), "trước\n");
+        assert!(saved[0].exists()); // the file is kept
+        ui.buf.undo();
+        assert_eq!(content(&ui), with_picture);
+
+        // a missing picture is left as readable text
+        load_text(&ui, "![](images/none.png)");
+        assert_eq!(content(&ui), "![](images/none.png)\n");
+        let (s, e) = ui.buf.bounds();
+        assert_eq!(ui.buf.text(&s, &e, false), "![](images/none.png)\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn separators_hold_together() {
+        let view = gtk::TextView::new();
+        let buf = view.buffer();
+        let tags = make_tags(&buf);
+        install_marker_guards(&view);
+        install_separator_skip(&buf);
+        let sep = store::separator("2026-12-18 23.03");
+        let text = format!("ab\n{sep}\ncd");
+        let set = |cursor: i32| {
+            buf.set_text(&text);
+            style(&buf, &tags, &|_| None);
+            buf.place_cursor(&buf.iter_at_offset(0));
+            buf.place_cursor(&buf.iter_at_offset(cursor));
+        };
+
+        set(28); // start of "cd"
+        view.emit_by_name::<()>("backspace", &[]);
+        assert_eq!(buffer_text(&buf), "ab\ncd");
+
+        set(2); // end of "ab"
+        view.emit_by_name::<()>("delete-from-cursor", &[&gtk::DeleteType::Chars, &1i32]);
+        assert_eq!(buffer_text(&buf), "ab\ncd");
+
+        set(2);
+        buf.place_cursor(&buf.iter_at_offset(10)); // downwards onto the separator
+        assert_eq!(buf.cursor_position(), 28);
+        buf.place_cursor(&buf.iter_at_offset(27)); // and back up
+        assert_eq!(buf.cursor_position(), 2);
+    }
+
+    fn ticked_notes_are_merged_through_the_list() {
+        let dir = std::env::temp_dir().join(format!("takenote-ui-{}", std::process::id()));
+        let bin = dir.join("trash");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, body) in [
+            ("2026-12-17 08.00 SQL - a.md", "SQL - a"),
+            ("2026-12-18 08.00 SQL - b.md", "SQL - b"),
+            ("2026-12-19 08.00 other.md", "other"),
+        ] {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        let app = gtk::Application::builder()
+            .application_id("io.github.kiet-ta.takenote.Test")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let to = bin.clone();
+        let discard: Discard = Box::new(move |p| {
+            std::fs::rename(p, to.join(p.file_name().unwrap())).map_err(|e| e.to_string())
+        });
+        let ui = build(&app, dir.clone(), discard, Box::new(|_| Ok(())));
+        let tick = |row: i32| {
+            ui.list_box
+                .row_at_index(row)
+                .and_then(|r| r.child())
+                .and_then(|b| b.first_child())
+                .and_then(|c| c.downcast::<gtk::CheckButton>().ok())
+                .expect("a checkbox first in the row")
+        };
+
+        show_list(&ui); // newest first: other, b, a
+        tick(1).set_active(true);
+        assert!(!ui.merge_button.get_visible());
+        tick(2).set_active(true);
+        assert!(ui.merge_button.get_visible());
+        assert_eq!(ui.merge_button.label().unwrap(), "Gộp (2)");
+
+        ui.list_entry.set_text("other"); // ticked notes filtered out stay ticked
+        ui.list_entry.set_text("");
+        assert!(tick(1).is_active() && tick(2).is_active() && !tick(0).is_active());
+
+        ui.merge_button.emit_clicked();
+        assert_eq!(ui.merge_entry.text(), "SQL");
+        on_escape(&ui);
+        assert!(ui.list_panel.get_visible() && !ui.merge_entry.get_visible());
+        assert!(tick(1).is_active() && ui.merge_button.get_visible());
+
+        ui.merge_button.emit_clicked();
+        ui.merge_entry.emit_activate();
+        let merged = "--- 2026-12-17 08.00 ---\nSQL - a\n--- 2026-12-18 08.00 ---\nSQL - b";
+        assert_eq!(content(&ui), merged);
+        assert!(!ui.list_panel.get_visible());
+        let mut left: Vec<String> = store::list(&dir).into_iter().map(|n| n.title).collect();
+        left.sort();
+        assert_eq!(left, ["SQL", "other"]);
+        assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 2);
+        // saving the open page afterwards must not bring the old notes back
+        assert!(flush(&ui));
+        assert_eq!(store::list(&dir).len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn hidden_markers_stay_in_the_file_and_stay_paired() {
+        let view = gtk::TextView::new();
+        let buf = view.buffer();
+        let tags = make_tags(&buf);
+        install_marker_guards(&view);
+        let set = |text: &str, cursor: i32| {
+            buf.set_text(text);
+            style(&buf, &tags, &|_| None);
+            buf.place_cursor(&buf.iter_at_offset(cursor));
+        };
+        let visible = || {
+            let (s, e) = buf.bounds();
+            buf.text(&s, &e, false).to_string()
+        };
+        let backspace = || view.emit_by_name::<()>("backspace", &[]);
+        let delete = |kind: gtk::DeleteType, count: i32| {
+            view.emit_by_name::<()>("delete-from-cursor", &[&kind, &count])
+        };
+
+        set("một **chữ đậm**", 0);
+        assert_eq!(visible(), "một chữ đậm");
+        assert_eq!(buffer_text(&buf), "một **chữ đậm**");
+
+        set("**ab**", 6);
+        backspace();
+        assert_eq!(buffer_text(&buf), "**a**");
+        buf.undo();
+        assert_eq!(buffer_text(&buf), "**ab**");
+
+        set("**ab**", 0);
+        delete(gtk::DeleteType::Chars, 1);
+        assert_eq!(buffer_text(&buf), "**b**");
+
+        set("x **ab** ", 9);
+        delete(gtk::DeleteType::WordEnds, -1);
+        assert_eq!(buffer_text(&buf), "x ");
+
+        set("xy **bold** z", 0);
+        buf.select_range(&buf.iter_at_offset(1), &buf.iter_at_offset(7));
+        backspace();
+        assert_eq!(buffer_text(&buf), "x**ld** z");
+
+        // typing over a selection that holds only the opening marker
+        set("xy **bold** z", 0);
+        buf.select_range(&buf.iter_at_offset(1), &buf.iter_at_offset(7));
+        clear_selection_safely(&view);
+        buf.insert_at_cursor("Q");
+        assert_eq!(buffer_text(&buf), "xQ**ld** z");
+
+        set("xy", 2);
+        backspace();
+        assert_eq!(buffer_text(&buf), "x");
+    }
 }

@@ -5,6 +5,7 @@ takenote is a Rust program (`gtk4` crate 0.11, GTK 4.12+). The code is split so 
 | Module | Role | Needs GTK |
 |---|---|---|
 | `src/store.rs` | File names, atomic writes, renaming, listing, the `Note` lifecycle | no |
+| `src/merge.rs` | Merging notes into one, the name offered for it | no |
 | `src/search.rs` | Case and diacritic folding, query matching, date labels | no |
 | `src/edit.rs` | Bold toggle, delete line, finding `**…**` pairs, on char indices | no |
 | `src/paper.rs` | Paper geometry and Cairo drawing (frame, ruled lines, margin) | drawing only |
@@ -14,7 +15,7 @@ takenote is a Rust program (`gtk4` crate 0.11, GTK 4.12+). The code is split so 
 
 `takenote` is a `GtkApplication` with `HANDLES_COMMAND_LINE`. The first launch becomes the primary instance, builds the window once (hidden) and keeps the process alive with `app.hold()`. Later launches (the key binding runs `takenote`) forward their arguments over D-Bus to the primary instance and exit, so showing the window does not pay GTK start-up cost.
 
-- `takenote`: hidden → show a new page; visible and focused → save and hide; visible but not focused → bring it up.
+- `takenote`: hidden → show the page that was left; visible and focused → save and hide; visible but not focused → bring it up. `Esc` hides and starts a new page. A page kept while hidden is re-read from its file before it is shown, so an edit or deletion made elsewhere is not overwritten.
 - `takenote --background`: make sure the process runs, show nothing (autostart).
 - `takenote --quit`: save and exit. `takenote <file.md>`: open one note.
 
@@ -26,10 +27,10 @@ The page is two layers in a `GtkOverlay`: a `DrawingArea` that paints the frame,
 
 For the lines to meet the text, every display line must be exactly one rule pitch tall:
 
-1. The pitch is derived from the font: the tallest Vietnamese glyph in Monaspace Krypton Bold (`Ẳ`, 1.129 em above the baseline) plus the deepest (`ỵ`, 0.47 em below), at 14 px, rounded up, plus 3 px of clearance: `ceil((1.129 + 0.47) × 14) + 3 = 26 px`.
-2. `TextView` is given `pixels_above_lines = pixels_inside_wrap = pitch − H` and `pixels_below_lines = 0`, where `H` is the natural line height. That makes every display line, wrapped or not, `pitch` tall.
-3. `H` and the baseline offset come from Pango at run time. GTK rounds the logical line height differently from `Layout::pixel_size()` (16 px versus 17 px for Krypton 14 px), so after the first layout the height GTK really used is read back (`iter_location`) and replaces the estimate if it differs.
-4. Rule `i` is drawn at `first_baseline + i × pitch − scroll`, where `first_baseline = frame + (pitch − H) + ascent`.
+1. The pitch is derived from the font: the tallest Vietnamese glyph in Monaspace Krypton Bold (`Ẳ`, 1.129 em above the baseline) plus the deepest (`ỵ`, 0.47 em below), at 16 px, rounded up, plus 3 px of clearance: `ceil((1.129 + 0.47) × 16) + 3 = 29 px`.
+2. `TextView` is given `pixels_above_lines = pixels_inside_wrap = pitch − H` and `pixels_below_lines = 0`, where `H` is the natural line height. That makes every display line `pitch` tall, except that GTK adds 1 px to a wrapped paragraph as a whole (see 4).
+3. `H` and the baseline offset come from Pango at run time. GTK rounds the logical line height differently from `Layout::pixel_size()` (at 14 px Krypton it was 16 px versus 17 px), so after the first layout the height GTK really used is read back (`iter_location`) and replaces the estimate if it differs.
+4. Each paragraph in view gets its rules from where GTK actually put it: row `j` at `top + first_baseline + j × pitch`, where `first_baseline = frame + (pitch − H) + ascent`; below the text they continue one pitch apart. A single grid from the top of the page drifted, because GTK makes a wrapped paragraph 1 px taller than its rows and that added up down a long note.
 
 The `line-height` CSS property is not used because its handling depends on the GTK version.
 
@@ -49,7 +50,19 @@ Autosave runs one second after the last edit and whenever the window hides, a ne
 
 ## Bold
 
-Bold is stored as Markdown `**text**`, so the files stay readable everywhere. The window shows the text between a pair in bold and dims the markers. Monaspace Krypton is monospaced in every weight (0.62 em advance), so bold does not move the text off the ruled lines. `Ctrl+B` with no selection and the cursor right before a closing `**` steps over the marker instead of inserting a new pair, which turns bold off while typing.
+Bold is stored as Markdown `**text**`, so the files stay readable everywhere. The window shows the text between a pair in bold and hides the markers (an empty `****` stays visible, dimmed). Because the markers are still in the buffer, the text is read with hidden characters included, and Backspace, Delete, word delete, cut, typing over and pasting over a selection remove a marker only together with its partner, when no text is left between them. Monaspace Krypton is monospaced in every weight (0.62 em advance), so bold does not move the text off the ruled lines. `Ctrl+B` with no selection and the cursor right before a closing `**` steps over the marker instead of inserting a new pair, which turns bold off while typing.
+
+## Merged notes
+
+A merged note is ordinary text in which each part starts with a line `--- YYYY-MM-DD HH.MM ---` (the time of the note it came from). There is no title line: the name is the file name, and a note that starts with such a line never renames itself. Merging a merged note again splits it at these lines, so parts are reordered by time and never nest. The merged file is written first (atomically); only then are the originals moved to the Trash with `gio::File::trash`. A note that cannot be trashed stays and is reported.
+
+In the window the line is drawn on the paper: its text is hidden (the newline stays visible, so the row keeps one pitch; a transparent colour is not enough because a selection repaints it), and `paper::draw_separator` paints the line and the date at that row. The cursor never stays on such a row, and any deletion that touches it removes the whole line.
+
+## Pictures
+
+A picture is one line `![](images/NAME.png)`; only that exact shape, inside the note's own `images/` folder, is shown (no other folders, no URLs). The line's text is hidden like a separator's, a tag with `pixels_below_lines = (rows − 1) × pitch` makes room, and the picture is drawn on the paper at the width of the writing area, so it follows the window size and the text below stays on the lines. The tag has to cover the newline too: GTK takes paragraph spacing from the first visible character. The same rules as for separators apply: the cursor never stays on the line and a deletion that touches it removes it whole. The file is kept when its line is deleted. Pictures are decoded once per page, and drawn from a copy shrunk to the current width (shrinking a 1920×1200 capture on every draw took 14 ms).
+
+`Ctrl+V` takes the image only when the clipboard offers no plain text. A double-click opens the file with the handler of `https`, that is the web browser.
 
 ## Escape and input methods
 

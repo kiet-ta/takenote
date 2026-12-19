@@ -13,12 +13,14 @@ Press a key, type, press `Esc`. Every note is a plain Markdown file named after 
 ## Features
 
 - **Opens instantly.** A small background process keeps the window ready; the cursor is already in the page.
-- **One fresh page per open.** Nothing is written to disk until you type something.
+- **The page stays until `Esc`.** The toggle key shows and hides the same page; `Esc` finishes it, and the next show starts a new one. Nothing is written to disk until you type something.
 - **Autosave.** One second after you stop typing and whenever the window hides. Files are written atomically (temp file, then rename).
 - **Plain files.** Notes are `.md` files in `~/notes/`, for example `2026-01-15 09.30 Calculus II by parts.md`. The name follows the first line until you rename the note with `Ctrl+R`.
 - **List and search** (`Ctrl+K`). Matching ignores case and diacritics (`tieng viet` finds `tiếng việt`) and understands dates (`17/12`, `17/12/2026`, `2026-12-17`, `21:05`).
+- **Merge small notes.** Tick two or more in the list, press `Gộp` (merge), name the result and press `Enter`. The parts are ordered by time with a dated line between them, and the originals go to the Trash.
+- **Pictures.** `Ctrl+V` with an image on the clipboard (a screenshot, "copy image" in a browser) files it under `~/notes/images/` and shows it in the note, as wide as the page. Double-click opens it in the web browser. The note keeps a plain `![](images/…)` line.
 - **Ruled paper.** Text sits on the lines, including wrapped lines and stacked Vietnamese diacritics.
-- **Small editing set.** Bold (`**text**`), delete line, undo and redo.
+- **Small editing set.** Bold (stored as `**text**`, the markers are hidden), delete line, undo and redo.
 - **Input methods.** Developed with fcitx5 and Vietnamese Telex (fcitx5-bamboo).
 - **Offline and tiny.** No network access, no telemetry, no configuration file.
 
@@ -43,8 +45,9 @@ cargo install --path . --locked      # installs ~/.cargo/bin/takenote
 Add these to `~/.config/hypr/hyprland.lua` (the Lua configuration used by Hyprland 0.55 and newer). The first three are needed; the ones after them are optional:
 
 ```lua
--- 1. Toggle the note window: hidden -> new page, visible -> hide.
-hl.bind("SUPER + SHIFT + N", hl.dsp.exec_cmd("~/.cargo/bin/takenote"))
+-- 1. Toggle the note window: hidden -> show, visible -> hide.
+-- fcitx5's Quick Phrase also uses SUPER+grave by default; this bind takes it (SUPER+; still opens it).
+hl.bind("SUPER + grave", hl.dsp.exec_cmd("~/.cargo/bin/takenote"))
 
 -- 2. Start the background process at login (put it where your other autostart commands are).
 hl.exec_cmd("~/.cargo/bin/takenote --background")
@@ -58,6 +61,8 @@ hl.window_rule({
   move = { "monitor_w-window_w-24", "24" },
   border_size = 0, -- the page draws its own thin frame
   rounding = 0,    -- Hyprland rounds every window by default; keep the corners square
+  no_anim = true,  -- appear and hide at once instead of playing the window animation
+  pin = true,      -- stay above other windows, on every workspace, until you hide it
 })
 ```
 
@@ -81,41 +86,48 @@ end)
 
 (Checked on Hyprland 0.56.2 by reading the option back with `hyprctl getoption decoration:dim_inactive`: `false` while the note is open, `true` after it hides. The visual effect on other windows was not measured. A config reload while the note is open turns dimming back on until the next open or close.)
 
-Optional: open the note where you last left it. A Wayland window cannot place itself, so Hyprland has to remember the spot. Put this after the window rule above:
+Optional: open the note where you last left it, at the size you left it (`SUPER` + right-drag resizes a floating window in the default Hyprland binds). A Wayland window cannot place itself, so Hyprland has to remember the spot. Put this after the window rule above:
 
 ```lua
 local state = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")
 local position_file = state .. "/takenote-position"
 
-local function place(x, y)
-  hl.window_rule({
+local function place(x, y, width, height)
+  local rule = {
     name = "takenote-position", -- same name: the new rule replaces the old one
     match = { class = "^(io\\.github\\.kiet-ta\\.takenote)$" },
     move = { "min(" .. x .. ",monitor_w-window_w)", "min(" .. y .. ",monitor_h-window_h)" },
-  })
+  }
+  if width then
+    rule.size = { "min(" .. width .. ",monitor_w)", "min(" .. height .. ",monitor_h)" }
+  end
+  hl.window_rule(rule)
 end
 
 local f = io.open(position_file, "r")
 if f then
-  local x, y = (f:read("l") or ""):match("^(%d+) (%d+)$")
+  local line = f:read("l") or ""
   f:close()
-  if x then place(x, y) end
+  local x, y, width, height = line:match("^(%d+) (%d+) (%d+) (%d+)$")
+  if not x then x, y = line:match("^(%d+) (%d+)$") end -- older file: only the spot
+  if x then place(x, y, width, height) end
 end
 
 hl.on("window.close", function(w)
   if w.class ~= "io.github.kiet-ta.takenote" or not w.monitor then return end
   local x = math.max(0, math.floor(w.at.x - w.monitor.x))
   local y = math.max(0, math.floor(w.at.y - w.monitor.y))
-  place(x, y)
+  local width, height = math.floor(w.size.x), math.floor(w.size.y)
+  place(x, y, width, height)
   local out = io.open(position_file, "w")
   if out then
-    out:write(x, " ", y, "\n")
+    out:write(x, " ", y, " ", width, " ", height, "\n")
     out:close()
   end
 end)
 ```
 
-(Checked on Hyprland 0.56.2 with one monitor: the spot survives hiding and `hyprctl reload`, and a saved spot outside the screen is pulled back inside. A second monitor was not tested.)
+(Checked on Hyprland 0.56.2 with one monitor: the spot and the size survive hiding, and the spot survives `hyprctl reload` and is pulled back inside the screen. A second monitor was not tested.)
 
 If you still use the classic `hyprland.conf` syntax, translate the same three rules for your Hyprland version; they are not tested here.
 The window class (Wayland app id) is `io.github.kiet-ta.takenote`.
@@ -124,16 +136,17 @@ The window class (Wayland app id) is `io.github.kiet-ta.takenote`.
 
 | Key | Action |
 |---|---|
-| `SUPER+SHIFT+N` | Show a new blank page; press again to hide |
-| `Esc` | Close the list or rename box; otherwise save and hide. While an input method holds an uncommitted word, `Esc` goes to the input method first |
-| `Ctrl+K` | List and search notes (newest first); `Enter` opens, `Up`/`Down` move |
+| `` SUPER+` `` | Show or hide the note, on the page you left |
+| `Esc` | Close the list or rename box; otherwise save, hide, and start a new page next time. While an input method holds an uncommitted word, `Esc` goes to the input method first |
+| `Ctrl+K` | List and search notes (newest first); `Enter` opens, `Up`/`Down` move; tick boxes to merge |
+| `Ctrl+V` | Paste text, or file and show the image on the clipboard |
 | `Ctrl+R` | Rename the note (empty name: follow the first line again) |
 | `Ctrl+B` | Bold the selection (`**text**`); with no selection, toggles bold while typing |
 | `Ctrl+Shift+K` | Delete the current line |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
 | `Ctrl+N` | Save this page and start a new one |
 
-Mouse: press and drag anywhere on the note to move it. To select text, click where it starts, then `Shift`+click or `Shift`+drag to where it ends.
+Mouse: drag over the lines of text to select. Drag the red margin, or the empty paper below the last line, to move the note (the pointer turns into a hand).
 
 Command line:
 

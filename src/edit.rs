@@ -1,5 +1,7 @@
 //! Text edits as pure functions over char indices (GTK buffer offsets are char offsets).
 
+use crate::store::{parse_image, parse_separator};
+
 /// "Replace chars [start, end) of the original with `text`, then select `sel` (new coordinates)."
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Replace {
@@ -18,8 +20,17 @@ fn marker_at(chars: &[char], i: usize) -> bool {
 /// `**`, in which case it just steps over it (turning bold off while typing).
 pub fn toggle_bold(chars: &[char], a: usize, b: usize) -> Replace {
     let len = chars.len();
-    let (s, e) = (a.min(b).min(len), a.max(b).min(len));
-    if s >= 2 && marker_at(chars, s - 2) && marker_at(chars, e) {
+    let (mut s, mut e) = (a.min(b).min(len), a.max(b).min(len));
+    let pairs = hidden_pairs(chars);
+    // Hidden markers at the ends of a selection are not something the user picked.
+    while s < e && is_hidden(&pairs, s) {
+        s += 1;
+    }
+    while s < e && is_hidden(&pairs, e - 1) {
+        e -= 1;
+    }
+    let empty_pair = s == e && s >= 2 && marker_at(chars, s - 2) && marker_at(chars, e);
+    if empty_pair || pairs.iter().any(|p| p.inner() == (s, e)) {
         return Replace {
             start: s - 2,
             end: e + 2,
@@ -45,13 +56,173 @@ pub fn toggle_bold(chars: &[char], a: usize, b: usize) -> Replace {
             sel: (s + 2, s + 2),
         };
     }
-    let inner: String = chars[s..e].iter().collect();
+    // A selection that runs into bold text becomes one bold run instead of nested markers.
+    if s < e {
+        for p in &pairs {
+            let inside = s >= p.open.1 && e <= p.close.0;
+            if !inside && p.open.0 < e && s < p.close.1 {
+                s = s.min(p.open.0);
+                e = e.max(p.close.1);
+            }
+        }
+    }
+    let inner: String = (s..e)
+        .filter(|&i| !is_hidden(&pairs, i))
+        .map(|i| chars[i])
+        .collect();
+    let n = inner.chars().count();
     Replace {
         start: s,
         end: e,
         text: format!("**{inner}**"),
-        sel: (s + 2, e + 2),
+        sel: (s + 2, s + 2 + n),
     }
+}
+
+/// The `**…**` pairs that have text inside, in buffer offsets. Their markers are hidden on screen;
+/// an empty `****` stays visible so there is something to type into.
+pub fn hidden_pairs(chars: &[char]) -> Vec<Span> {
+    let mut out = Vec::new();
+    let mut base = 0;
+    for line in chars.split(|&c| c == '\n') {
+        for sp in bold_spans(line) {
+            let (a, b) = sp.inner();
+            if b > a {
+                out.push(Span {
+                    open: (base + sp.open.0, base + sp.open.1),
+                    close: (base + sp.close.0, base + sp.close.1),
+                });
+            }
+        }
+        base += line.len() + 1;
+    }
+    out
+}
+
+fn is_hidden(pairs: &[Span], i: usize) -> bool {
+    pairs
+        .iter()
+        .any(|p| (p.open.0..p.open.1).contains(&i) || (p.close.0..p.close.1).contains(&i))
+}
+
+/// Lines that are shown as one block (a separator of a merged note, or a picture), as [start, end)
+/// offsets with the newline not included.
+pub fn block_lines(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut base = 0;
+    for line in chars.split(|&c| c == '\n') {
+        if matches!(line.first(), Some('-' | '!')) {
+            let text: String = line.iter().collect();
+            if parse_separator(&text).is_some() || parse_image(&text).is_some() {
+                out.push((base, base + line.len()));
+            }
+        }
+        base += line.len() + 1;
+    }
+    out
+}
+
+/// Whether some deletions in this text need the rules below instead of the toolkit's own.
+pub fn needs_guard(chars: &[char]) -> bool {
+    !hidden_pairs(chars).is_empty() || !block_lines(chars).is_empty()
+}
+
+/// Where the cursor should go when it lands on a block line: the next ordinary line when moving
+/// `forward`, the end of the previous one otherwise. `None` if `pos` is fine where it is.
+pub fn off_block(chars: &[char], pos: usize, forward: bool) -> Option<usize> {
+    let seps = block_lines(chars);
+    let at = seps.iter().position(|&(s, e)| (s..=e).contains(&pos))?;
+    let mut down = at;
+    while down + 1 < seps.len() && seps[down + 1].0 == seps[down].1 + 1 {
+        down += 1;
+    }
+    let mut up = at;
+    while up > 0 && seps[up - 1].1 + 1 == seps[up].0 {
+        up -= 1;
+    }
+    let next = (seps[down].1 < chars.len()).then(|| seps[down].1 + 1);
+    let prev = seps[up].0.checked_sub(1);
+    if forward {
+        next.or(prev)
+    } else {
+        prev.or(next)
+    }
+}
+
+/// Deletes [a, b) without leaving half of a hidden pair behind: a marker in the range stays unless
+/// all the text of its pair goes, in which case both markers go too. The cursor ends where `anchor` was.
+fn delete_in_pairs(chars: &[char], pairs: &[Span], a: usize, b: usize, anchor: usize) -> Replace {
+    let mut gone: Vec<bool> = (0..chars.len()).map(|i| i >= a && i < b).collect();
+    for p in pairs {
+        let (s, e) = p.inner();
+        let emptied = gone[s..e].iter().all(|&g| g);
+        for i in (p.open.0..p.open.1).chain(p.close.0..p.close.1) {
+            gone[i] = emptied;
+        }
+    }
+    // A block line goes whole, or it stays on a line of its own.
+    for (s, e) in block_lines(chars) {
+        let end = (e + 1).min(chars.len()); // the line with its newline
+        if s > 0 && (a, b) == (s - 1, s) {
+            // Delete at the end of the line above: remove the separator, keep that newline
+            gone[s - 1] = false;
+            gone[s..end].fill(true);
+        } else if gone[s..end].contains(&true) {
+            gone[s..end].fill(true);
+        } else if s > 0 && gone[s - 1] {
+            let before = (0..s).rev().find(|&i| !gone[i]);
+            if before.is_some_and(|i| chars[i] != '\n') {
+                gone[s - 1] = false; // or the separator would join the text before it
+            }
+        }
+    }
+    let start = gone.iter().position(|&g| g).unwrap_or(anchor);
+    let end = gone.iter().rposition(|&g| g).map_or(anchor, |i| i + 1);
+    let text = (start..end)
+        .filter(|&i| !gone[i])
+        .map(|i| chars[i])
+        .collect();
+    let cur = anchor - gone[..anchor].iter().filter(|&&g| g).count();
+    Replace {
+        start,
+        end,
+        text,
+        sel: (cur, cur),
+    }
+}
+
+/// Backspace (`forward == false`) or Delete next to hidden markers: act on the nearest visible char.
+/// `None` when no marker is involved, so the toolkit's own deletion is right.
+pub fn delete_char(chars: &[char], cursor: usize, forward: bool) -> Option<Replace> {
+    let len = chars.len();
+    let pairs = hidden_pairs(chars);
+    let c = cursor.min(len);
+    let plain = if forward {
+        (c < len).then_some(c)
+    } else {
+        c.checked_sub(1)
+    };
+    let target = if forward {
+        (c..len).find(|&i| !is_hidden(&pairs, i))
+    } else {
+        (0..c).rev().find(|&i| !is_hidden(&pairs, i))
+    };
+    let Some(t) = target else {
+        // only markers on that side: swallow the key
+        return plain.map(|_| delete_in_pairs(chars, &pairs, c, c, c));
+    };
+    let r = delete_in_pairs(chars, &pairs, t, t + 1, t);
+    let is_plain = plain == Some(t) && (r.start, r.end) == (t, t + 1) && r.text.is_empty();
+    (!is_plain).then_some(r)
+}
+
+/// The same rule for a selection or a word. `None` when deleting [a, b) as it is does no harm.
+pub fn delete_range(chars: &[char], a: usize, b: usize) -> Option<Replace> {
+    let len = chars.len();
+    let (s, e) = (a.min(b).min(len), a.max(b).min(len));
+    let r = delete_in_pairs(chars, &hidden_pairs(chars), s, e, s);
+    let is_plain = (r.start, r.end) == (s, e) && r.text.is_empty();
+    (!is_plain).then_some(r)
 }
 
 /// True when `pos` is the first char of the closing marker of a `**…**` pair on its own line.
@@ -82,6 +253,13 @@ pub fn delete_line(chars: &[char], cursor: usize) -> Replace {
         Some(i) => Replace {
             start,
             end: c + i + 1,
+            text: String::new(),
+            sel: (start, start),
+        },
+        // the newline above belongs to a picture or separator: keep it
+        None if block_lines(chars).iter().any(|&(_, e)| e + 1 == start) => Replace {
+            start,
+            end: len,
             text: String::new(),
             sel: (start, start),
         },
@@ -335,6 +513,111 @@ mod tests {
         let before_marker = u.chars().position(|x| x == 'b').unwrap() + 1;
         let r = toggle_bold(&c(u), before_marker, before_marker);
         assert_eq!(apply(u, &r), "**a\nb****** c");
+    }
+
+    fn after(text: &str, r: Option<Replace>) -> (String, usize) {
+        let r = r.expect("a marker is involved");
+        (apply(text, &r), r.sel.0)
+    }
+
+    #[test]
+    fn backspace_and_delete_skip_hidden_markers() {
+        let t = "**ab**";
+        assert_eq!(after(t, delete_char(&c(t), 6, false)), ("**a**".into(), 3));
+        assert_eq!(after(t, delete_char(&c(t), 0, true)), ("**b**".into(), 2));
+        // the last bold letter takes its markers with it
+        let u = "x**b**y";
+        assert_eq!(after(u, delete_char(&c(u), 6, false)), ("xy".into(), 1));
+        assert_eq!(after(u, delete_char(&c(u), 1, true)), ("xy".into(), 1));
+        // nothing visible before the cursor: the key does nothing instead of eating a marker
+        assert_eq!(after(t, delete_char(&c(t), 2, false)), (t.into(), 2));
+    }
+
+    #[test]
+    fn plain_deletions_are_left_to_the_toolkit() {
+        assert_eq!(delete_char(&c("abc"), 2, false), None);
+        assert_eq!(delete_char(&c("**abc**"), 4, false), None);
+        assert_eq!(delete_char(&c("**ab**\n"), 7, false), None);
+        assert_eq!(delete_char(&c("a****b"), 3, false), None); // empty pair is visible
+        assert_eq!(delete_char(&c(""), 0, false), None);
+        assert_eq!(delete_range(&c("a **b** c"), 0, 9), None); // whole pair inside the range
+    }
+
+    #[test]
+    fn a_selection_cannot_take_half_a_pair() {
+        let t = "xy **bold** z";
+        // from "y" into the middle of the word: the opening marker stays
+        assert_eq!(after(t, delete_range(&c(t), 1, 7)), ("x**ld** z".into(), 1));
+        // from the middle of the word past its end: the closing marker stays
+        assert_eq!(
+            after(t, delete_range(&c(t), 7, 13)),
+            ("xy **bo**".into(), 7)
+        );
+    }
+
+    #[test]
+    fn bold_over_bold_text_gives_one_run() {
+        let t = "**a** b **c**";
+        let r = toggle_bold(&c(t), 2, 11); // the visible "a b c"
+        assert_eq!(apply(t, &r), "**a b c**");
+        assert_eq!(r.sel, (2, 7));
+        let u = "aa **bb** cc";
+        let r = toggle_bold(&c(u), 0, 6); // "aa " plus half of the bold word
+        assert_eq!(apply(u, &r), "**aa bb** cc");
+    }
+
+    const SEP: &str = "--- 2026-12-18 23.03 ---"; // 24 chars
+
+    #[test]
+    fn a_separator_is_deleted_whole() {
+        let t = format!("ab\n{SEP}\ncd");
+        let joined = "ab\ncd".to_string();
+        // Backspace at the start of the line below, Delete at the end of the line above
+        assert_eq!(
+            after(&t, delete_char(&c(&t), 28, false)),
+            (joined.clone(), 3)
+        );
+        assert_eq!(after(&t, delete_char(&c(&t), 2, true)), (joined.clone(), 2));
+        // a word delete or selection that ends inside the line
+        assert_eq!(after(&t, delete_range(&c(&t), 20, 28)).0, joined);
+        // from the middle of the line above up to the separator: it stays on its own line
+        assert_eq!(
+            after(&t, delete_range(&c(&t), 1, 3)).0,
+            format!("a\n{SEP}\ncd")
+        );
+        // the whole line above may go
+        assert_eq!(delete_range(&c(&t), 0, 3), None);
+        // ordinary editing next to it is untouched
+        assert_eq!(delete_char(&c(&t), 2, false), None);
+        assert_eq!(delete_char(&c(&t), 30, false), None);
+    }
+
+    #[test]
+    fn a_picture_line_is_one_block_too() {
+        let link = "![](images/a.png)"; // 17 chars
+        let t = format!("ab\n{link}\ncd");
+        assert_eq!(block_lines(&c(&t)), vec![(3, 20)]);
+        assert_eq!(after(&t, delete_char(&c(&t), 21, false)).0, "ab\ncd");
+        assert_eq!(off_block(&c(&t), 3, true), Some(21));
+        // Ctrl+Shift+K on the empty line under a picture leaves the picture and its newline
+        let u = format!("{link}\n");
+        let r = delete_line(&c(&u), 18);
+        assert_eq!(apply(&u, &r), u);
+    }
+
+    #[test]
+    fn the_cursor_leaves_block_lines() {
+        let t = c(&format!("ab\n{SEP}\ncd"));
+        assert_eq!(off_block(&t, 3, true), Some(28));
+        assert_eq!(off_block(&t, 27, false), Some(2));
+        assert_eq!(off_block(&t, 2, true), None);
+        assert_eq!(off_block(&t, 28, false), None);
+        let first = c(&format!("{SEP}\ncd")); // nothing above the first line
+        assert_eq!(off_block(&first, 0, false), Some(25));
+        let two = c(&format!("a\n{SEP}\n{SEP}\nb"));
+        assert_eq!(off_block(&two, 2, true), Some(52));
+        assert_eq!(off_block(&two, 30, false), Some(1));
+        assert_eq!(off_block(&c(SEP), 0, true), None);
     }
 
     #[test]

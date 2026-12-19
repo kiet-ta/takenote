@@ -50,6 +50,37 @@ pub fn parse_stamp(s: &str) -> Option<Stamp> {
     Some(st)
 }
 
+/// The line that starts each part of a merged note: "--- 2026-12-18 23.03 ---".
+pub fn separator(stamp: &str) -> String {
+    format!("--- {stamp} ---")
+}
+
+/// The stamp of a separator line, or `None` for any other line.
+pub fn parse_separator(line: &str) -> Option<&str> {
+    let stamp = line.strip_prefix("--- ")?.strip_suffix(" ---")?;
+    (stamp.len() == STAMP_LEN && parse_stamp(stamp).is_some()).then_some(stamp)
+}
+
+/// The line that shows a picture stored under the note's own `images/` folder.
+pub fn image_link(name: &str) -> String {
+    format!("![](images/{name})")
+}
+
+/// The relative path of an image line, "![alt](images/name.png)". Anything else is ordinary text:
+/// no links, no other folders, no network.
+pub fn parse_image(line: &str) -> Option<&str> {
+    let (_, target) = line.strip_prefix("![")?.split_once("](")?;
+    let path = target.strip_suffix(')')?;
+    let name = path.strip_prefix("images/")?;
+    let lower = name.to_ascii_lowercase();
+    let picture = [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e));
+    (picture && !name.starts_with('.') && !name.contains(['/', '\\', ')'])).then_some(path)
+}
+
+fn starts_merged(content: &str) -> bool {
+    content.lines().next().and_then(parse_separator).is_some()
+}
+
 /// Turns raw text into a safe file-name title (no markup, no `/`, no control chars,
 /// single spaces, capped by characters and bytes).
 pub fn sanitize_title(raw: &str) -> String {
@@ -83,6 +114,7 @@ pub fn sanitize_title(raw: &str) -> String {
 pub fn title_of(content: &str) -> String {
     content
         .lines()
+        .filter(|l| parse_separator(l).is_none() && parse_image(l).is_none())
         .map(sanitize_title)
         .find(|t| !t.is_empty())
         .unwrap_or_default()
@@ -232,7 +264,8 @@ impl Note {
         })?;
         let content = fs::read_to_string(path)?;
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        let auto = strip_collision(&title) == title_of(&content);
+        // a merged note keeps the name it was given, even if a part happens to start with it
+        let auto = !starts_merged(&content) && strip_collision(&title) == title_of(&content);
         Ok((
             Note {
                 dir,
@@ -244,7 +277,7 @@ impl Note {
         ))
     }
 
-    #[cfg(test)]
+    /// The note's file, once it has one.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -252,6 +285,11 @@ impl Note {
     #[cfg(test)]
     pub fn is_auto(&self) -> bool {
         self.auto
+    }
+
+    /// The folder of the note; picture links are relative to it.
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// Title part of the current file name, if the file exists.
@@ -321,7 +359,7 @@ impl Note {
             fs::rename(&p, &target)?;
             self.path = Some(target);
         }
-        self.auto = title == title_of(content);
+        self.auto = !starts_merged(content) && title == title_of(content);
         Ok(())
     }
 
@@ -394,6 +432,53 @@ mod tests {
         assert_eq!(title_of("\n\n  Giải tích 2\nbody"), "Giải tích 2");
         assert_eq!(title_of("###\nreal title"), "real title");
         assert_eq!(title_of(""), "");
+    }
+
+    #[test]
+    fn separator_lines_are_exact_and_never_a_title() {
+        assert_eq!(separator(ST), "--- 2026-12-17 21.05 ---");
+        assert_eq!(parse_separator(&separator(ST)), Some(ST));
+        for no in [
+            "---",
+            "--- x ---",
+            "--- 2026-13-17 21.05 ---",
+            " --- 2026-12-17 21.05 ---",
+        ] {
+            assert_eq!(parse_separator(no), None, "{no}");
+        }
+        assert_eq!(title_of("--- 2026-12-17 21.05 ---\nSQL\n"), "SQL");
+    }
+
+    #[test]
+    fn image_lines_are_strict_and_never_a_title() {
+        let link = image_link("20261219-154012.png");
+        assert_eq!(link, "![](images/20261219-154012.png)");
+        assert_eq!(parse_image(&link), Some("images/20261219-154012.png"));
+        assert_eq!(parse_image("![ảnh](images/a.JPG)"), Some("images/a.JPG"));
+        for no in [
+            "![](a.png)",
+            "![](images/../a.png)",
+            "![](images/.a.png)",
+            "![](images/a.gif)",
+            "![](https://x/images/a.png)",
+            "xem ![](images/a.png)",
+            "![](images/a.png) nhé",
+        ] {
+            assert_eq!(parse_image(no), None, "{no}");
+        }
+        assert_eq!(title_of(&format!("{link}\nchú thích")), "chú thích");
+        assert_eq!(title_of(&link), "");
+    }
+
+    #[test]
+    fn a_merged_note_keeps_its_name() {
+        let d = tmpdir("merged");
+        let p = d.join("2026-12-19 10.00 SQL.md");
+        fs::write(&p, "--- 2026-12-17 21.05 ---\nSQL").unwrap();
+        let (mut n, _) = Note::open(&p).unwrap();
+        assert!(!n.is_auto()); // although the first part is exactly the name
+        n.finish("--- 2026-12-17 21.05 ---\nkhác").unwrap();
+        assert_eq!(n.path().unwrap(), p);
     }
 
     #[test]

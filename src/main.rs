@@ -1,4 +1,5 @@
 mod edit;
+mod merge;
 mod paper;
 mod search;
 mod store;

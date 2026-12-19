@@ -10,12 +10,14 @@ Bấm một phím, gõ, bấm `Esc`. Mỗi ghi chú là một file Markdown thư
 ## Tính năng
 
 - Mở ngay: một tiến trình nền giữ sẵn cửa sổ, con trỏ đã nằm trong trang.
-- Mỗi lần mở là một trang trắng mới; gõ chữ đầu tiên mới có file trên đĩa.
+- Trang đang viết được giữ cho tới khi bấm `Esc`: phím bật/tắt chỉ hiện và ẩn đúng trang đó, `Esc` là xong trang, lần mở sau là trang mới. Gõ chữ đầu tiên mới có file trên đĩa.
 - Tự lưu sau khi ngừng gõ 1 giây và khi ẩn cửa sổ; ghi file nguyên tử (ghi file tạm rồi đổi tên).
 - Ghi chú là file `.md` trong `~/notes/`, ví dụ `2026-01-15 09.30 Calculus II by parts.md`. Tên theo dòng đầu cho đến khi bạn đổi tên bằng `Ctrl+R`.
 - `Ctrl+K`: danh sách và tìm kiếm, không phân biệt hoa thường và dấu (`tieng viet` tìm được `tiếng việt`), hiểu ngày (`17/12`, `17/12/2026`, `2026-12-17`, `21:05`).
+- Gộp ghi chú nhỏ: trong danh sách, tick từ hai ghi chú, bấm `Gộp`, đặt tên rồi `Enter`. Các phần xếp theo thời gian, ngăn nhau bằng đường kẻ có ngày giờ, còn ghi chú cũ vào Thùng rác.
+- Ảnh: clipboard đang là ảnh (ảnh chụp màn hình, "sao chép hình ảnh" trên trình duyệt) thì `Ctrl+V` lưu vào `~/notes/images/` và hiện ngay trong note, rộng bằng trang. Nhấp đúp để mở trong trình duyệt. File ghi chú chỉ thêm một dòng `![](images/…)`.
 - Giấy kẻ dòng: chữ nằm trên đường kẻ, kể cả dòng tự xuống hàng và dấu tiếng Việt chồng nhau.
-- Soạn thảo gọn: in đậm (`**chữ**`), xóa dòng, hoàn tác và làm lại.
+- Soạn thảo gọn: in đậm (lưu dạng `**chữ**`, dấu `**` được ẩn), xóa dòng, hoàn tác và làm lại.
 - Phát triển với fcitx5 và gõ Telex (fcitx5-bamboo).
 - Không dùng mạng, không thu thập dữ liệu, không có file cấu hình.
 
@@ -40,8 +42,9 @@ cargo install --path . --locked      # cài vào ~/.cargo/bin/takenote
 Thêm các phần sau vào `~/.config/hypr/hyprland.lua` (cấu hình Lua của Hyprland 0.55 trở lên). Ba phần đầu là cần thiết, các phần sau là tùy chọn:
 
 ```lua
--- 1. Bật/tắt cửa sổ: đang ẩn thì mở trang mới, đang hiện thì ẩn.
-hl.bind("SUPER + SHIFT + N", hl.dsp.exec_cmd("~/.cargo/bin/takenote"))
+-- 1. Bật/tắt cửa sổ: đang ẩn thì hiện, đang hiện thì ẩn.
+-- Quick Phrase của fcitx5 cũng dùng SUPER+grave mặc định; bind này lấy phím đó (SUPER+; vẫn mở được).
+hl.bind("SUPER + grave", hl.dsp.exec_cmd("~/.cargo/bin/takenote"))
 
 -- 2. Chạy tiến trình nền khi đăng nhập (đặt cạnh các lệnh tự khởi động khác).
 hl.exec_cmd("~/.cargo/bin/takenote --background")
@@ -55,6 +58,8 @@ hl.window_rule({
   move = { "monitor_w-window_w-24", "24" },
   border_size = 0, -- trang tự vẽ khung mỏng
   rounding = 0,    -- Hyprland bo góc mọi cửa sổ theo mặc định; giữ góc vuông
+  no_anim = true,  -- hiện và ẩn ngay, không chạy hiệu ứng cửa sổ
+  pin = true,      -- luôn nằm trên cửa sổ khác, theo sang mọi workspace, cho tới khi bạn ẩn
 })
 ```
 
@@ -78,41 +83,48 @@ end)
 
 (Đã kiểm tra trên Hyprland 0.56.2 bằng cách đọc lại tùy chọn với `hyprctl getoption decoration:dim_inactive`: `false` khi note mở, `true` sau khi ẩn. Hiệu ứng nhìn thấy trên các cửa sổ khác chưa được đo. Nếu tải lại cấu hình lúc note đang mở thì dim bật lại cho tới lần mở hoặc ẩn tiếp theo.)
 
-Tùy chọn: mở note đúng chỗ bạn để lần trước. Cửa sổ Wayland không tự đặt vị trí được, nên Hyprland phải nhớ hộ. Đặt đoạn này sau window rule ở trên:
+Tùy chọn: mở note đúng chỗ và đúng cỡ bạn để lần trước (bind mặc định của Hyprland: `SUPER` + kéo chuột phải để đổi cỡ cửa sổ nổi). Cửa sổ Wayland không tự đặt vị trí được, nên Hyprland phải nhớ hộ. Đặt đoạn này sau window rule ở trên:
 
 ```lua
 local state = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")
 local position_file = state .. "/takenote-position"
 
-local function place(x, y)
-  hl.window_rule({
+local function place(x, y, width, height)
+  local rule = {
     name = "takenote-position", -- cùng tên: rule mới thay rule cũ
     match = { class = "^(io\\.github\\.kiet-ta\\.takenote)$" },
     move = { "min(" .. x .. ",monitor_w-window_w)", "min(" .. y .. ",monitor_h-window_h)" },
-  })
+  }
+  if width then
+    rule.size = { "min(" .. width .. ",monitor_w)", "min(" .. height .. ",monitor_h)" }
+  end
+  hl.window_rule(rule)
 end
 
 local f = io.open(position_file, "r")
 if f then
-  local x, y = (f:read("l") or ""):match("^(%d+) (%d+)$")
+  local line = f:read("l") or ""
   f:close()
-  if x then place(x, y) end
+  local x, y, width, height = line:match("^(%d+) (%d+) (%d+) (%d+)$")
+  if not x then x, y = line:match("^(%d+) (%d+)$") end -- older file: only the spot
+  if x then place(x, y, width, height) end
 end
 
 hl.on("window.close", function(w)
   if w.class ~= "io.github.kiet-ta.takenote" or not w.monitor then return end
   local x = math.max(0, math.floor(w.at.x - w.monitor.x))
   local y = math.max(0, math.floor(w.at.y - w.monitor.y))
-  place(x, y)
+  local width, height = math.floor(w.size.x), math.floor(w.size.y)
+  place(x, y, width, height)
   local out = io.open(position_file, "w")
   if out then
-    out:write(x, " ", y, "\n")
+    out:write(x, " ", y, " ", width, " ", height, "\n")
     out:close()
   end
 end)
 ```
 
-(Đã kiểm tra trên Hyprland 0.56.2 với một màn hình: vị trí còn giữ sau khi ẩn và sau `hyprctl reload`, vị trí nằm ngoài màn hình được kéo vào trong. Chưa thử với màn hình thứ hai.)
+(Đã kiểm tra trên Hyprland 0.56.2 với một màn hình: vị trí và cỡ còn giữ sau khi ẩn, vị trí còn giữ sau `hyprctl reload` và được kéo vào trong màn hình. Chưa thử với màn hình thứ hai.)
 
 Nếu bạn dùng `hyprland.conf` kiểu cũ, hãy chuyển ba quy tắc trên sang cú pháp của phiên bản Hyprland bạn đang dùng; phần đó chưa được thử ở đây.
 Class cửa sổ (app id Wayland) là `io.github.kiet-ta.takenote`.
@@ -121,16 +133,17 @@ Class cửa sổ (app id Wayland) là `io.github.kiet-ta.takenote`.
 
 | Phím | Việc |
 |---|---|
-| `SUPER+SHIFT+N` | Hiện trang trắng mới; bấm lần nữa để ẩn |
-| `Esc` | Đóng danh sách hoặc ô đổi tên; không có gì mở thì lưu và ẩn. Khi bộ gõ đang giữ một từ chưa chốt, `Esc` dành cho bộ gõ trước |
-| `Ctrl+K` | Danh sách và tìm kiếm (mới nhất ở trên); `Enter` mở, `Lên`/`Xuống` di chuyển |
+| `` SUPER+` `` | Hiện hoặc ẩn note, vẫn trang đang viết |
+| `Esc` | Đóng danh sách hoặc ô đổi tên; không có gì mở thì lưu, ẩn, và lần mở sau là trang mới. Khi bộ gõ đang giữ một từ chưa chốt, `Esc` dành cho bộ gõ trước |
+| `Ctrl+K` | Danh sách và tìm kiếm (mới nhất ở trên); `Enter` mở, `Lên`/`Xuống` di chuyển; tick ô để gộp |
+| `Ctrl+V` | Dán chữ, hoặc lưu và hiện ảnh đang có trên clipboard |
 | `Ctrl+R` | Đổi tên ghi chú (để trống: lại theo dòng đầu) |
 | `Ctrl+B` | In đậm đoạn chọn; không chọn gì thì bật/tắt đậm khi đang gõ |
 | `Ctrl+Shift+K` | Xóa dòng hiện tại |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Hoàn tác / làm lại |
 | `Ctrl+N` | Lưu trang này và mở trang mới |
 
-Chuột: giữ và kéo ở bất kỳ đâu trên tờ giấy để di chuyển. Muốn bôi chọn chữ: bấm vào chỗ đầu, rồi giữ `Shift` và bấm hoặc kéo tới chỗ cuối.
+Chuột: kéo trên dòng chữ là bôi chọn. Kéo ở lề đỏ hoặc phần giấy trống dưới dòng cuối là di chuyển tờ giấy (con trỏ đổi thành bàn tay).
 
 Dòng lệnh: `takenote` (bật/tắt), `takenote --background` (chạy nền, không hiện cửa sổ), `takenote --quit` (lưu và thoát), `takenote <file.md>` (mở một ghi chú). Đặt `TAKENOTE_DIR` để lưu ghi chú ở thư mục khác `~/notes`.
 
