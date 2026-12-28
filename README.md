@@ -19,6 +19,8 @@ Press a key, type, press `Esc`. Every note is a plain Markdown file named after 
 - **List and search** (`Ctrl+K`). Matching ignores case and diacritics (`tieng viet` finds `tiếng việt`) and understands dates (`17/12`, `17/12/2026`, `2026-12-17`, `21:05`).
 - **Merge small notes.** Tick two or more in the list, press `Gộp` (merge), name the result and press `Enter`. The parts are ordered by time with a dated line between them, and the originals go to the Trash.
 - **Pictures.** `Ctrl+V` with an image on the clipboard (a screenshot, "copy image" in a browser) files it under `~/notes/images/` and shows it in the note, as wide as the page. Double-click opens it in the web browser. The note keeps a plain `![](images/…)` line.
+- **Display math.** `\[…\]` and `$$…$$` blocks render offline on the ruled paper while keeping text below aligned to the lines. Move the cursor into a block to reveal and edit the LaTeX source; leave it to render again. Invalid formulas stay visible (dimmed) and the `.md` file is unchanged.
+- **PDF export.** `Ctrl+S` opens a Save dialog (defaulting to Downloads and remembering the last folder in the session) to export the note as a clean A4 PDF with copyable Vietnamese text, bold, merged-note dividers, images and vector formulas.
 - **Ruled paper.** Text sits on the lines, including wrapped lines and stacked Vietnamese diacritics.
 - **Small editing set.** Bold (stored as `**text**`, the markers are hidden), delete line, undo and redo.
 - **Input methods.** Developed with fcitx5 and Vietnamese Telex (fcitx5-bamboo).
@@ -144,6 +146,7 @@ The window class (Wayland app id) is `io.github.kiet-ta.takenote`.
 | `Ctrl+B` | Bold the selection (`**text**`); with no selection, toggles bold while typing |
 | `Ctrl+Shift+K` | Delete the current line |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
+| `Ctrl+S` | Export the note as an A4 PDF (opens a Save dialog) |
 | `Ctrl+N` | Save this page and start a new one |
 
 Mouse: drag over the lines of text to select. Drag the red margin, or the empty paper below the last line, to move the note (the pointer turns into a hand).
@@ -165,6 +168,7 @@ Set `TAKENOTE_DIR` to store notes somewhere other than `~/notes`.
 - Occasionally Hyprland maps the window without giving it focus. The app asks for focus again after 150, 400 and 800 ms. In a 40-cycle run the window had focus within one second every time; that is a sample, not a guarantee.
 - Hiding the window with the key binding while the input method holds an uncommitted word (Telex keeps a word pending until a space) can drop that word.
 - If the process is killed with SIGTERM, up to about one second of typing can be lost. `takenote --quit` saves first.
+- If GTK opens the `Ctrl+S` Save dialog inside the takenote process (rather than via `xdg-desktop-portal`), the `class`-only Hyprland window rule above may size it to `346×311`. If that happens, add `title = "^takenote$"` to `match` in the window rule.
 - The interface text (search placeholder, "not saved" notice, rename box) is in Vietnamese and is not translatable yet.
 - The window size, colours and key bindings are fixed in the source; there is no settings file.
 - No vi-style editing, images or sync.
@@ -178,3 +182,5 @@ Set `TAKENOTE_DIR` to store notes somewhere other than `~/notes`.
 ## License
 
 [MIT](LICENSE)
+
+The program embeds the KaTeX fonts (via `ratex-katex-fonts`, [SIL OFL 1.1](assets/fonts/KaTeX-OFL.txt)) and Latin Modern Roman ([GUST Font License](assets/fonts/GUST-FONT-LICENSE.txt)) to draw formulas.

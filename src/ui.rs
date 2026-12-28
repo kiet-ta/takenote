@@ -1,6 +1,6 @@
 //! The GTK side: resident application, the paper window, overlays, actions and key bindings.
 
-use crate::{edit, merge, paper, search, store};
+use crate::{edit, math, merge, paper, pdf, search, store};
 use gtk::{gdk, gio, glib, pango, prelude::*};
 use gtk4 as gtk;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -13,6 +13,8 @@ const APP_ID: &str = "io.github.kiet-ta.takenote";
 /// Autosave after this long without typing: short enough to lose at most a few seconds on a crash,
 /// long enough not to write on every key.
 const SAVE_IDLE_MS: u64 = 1000;
+/// Transient status notices (such as "Đã lưu PDF") clear after this long.
+const STATUS_CLEAR_MS: u64 = 3000;
 /// Gap between the red margin / right frame edge and the text.
 const TEXT_PAD: i32 = 6;
 /// Overlay panels sit inside the frame with a small gap.
@@ -55,7 +57,8 @@ button.paper-button {
   min-height: 26px; padding: 0 4px;
 }
 button.paper-button label { color: @INK@; font-family: "Monaspace Krypton", monospace; font-size: @FONT@px; }
-.paper-status { color: #B03A2E; font-family: "Monaspace Krypton", monospace; font-size: 11px; }
+.paper-status { background-color: @PAPER@; color: #B03A2E; font-family: "Monaspace Krypton", monospace; font-size: 11px; padding: 0 3px; }
+.paper-status.ok { color: @INK@; }
 "#;
 
 struct ListItem {
@@ -75,6 +78,11 @@ fn trash(path: &Path) -> Result<(), String> {
 /// Shows a picture full size. A field so that tests do not start a browser.
 type Open = Box<dyn Fn(&Path) -> Result<(), String>>;
 
+/// Picks where to save a PDF, calling `done` with `Some(path)` or `None` if cancelled.
+/// A field so that tests can return a path without opening a real dialog.
+type ChoosePdf =
+    Box<dyn Fn(&gtk::ApplicationWindow, &Path, &str, Box<dyn FnOnce(Option<PathBuf>)>)>;
+
 /// The browser rather than whatever opens PNG files: the user wants the picture on a full page.
 fn open_in_browser(path: &Path) -> Result<(), String> {
     let browser = gio::AppInfo::default_for_uri_scheme("https").ok_or("no web browser")?;
@@ -82,6 +90,66 @@ fn open_in_browser(path: &Path) -> Result<(), String> {
     browser
         .launch_uris(&[uri.as_str()], None::<&gio::AppLaunchContext>)
         .map_err(|e| e.to_string())
+}
+
+fn choose_pdf_dialog(
+    win: &gtk::ApplicationWindow,
+    folder: &Path,
+    name: &str,
+    done: Box<dyn FnOnce(Option<PathBuf>)>,
+) {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("PDF (*.pdf)"));
+    filter.add_suffix("pdf");
+    filter.add_mime_type("application/pdf");
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+
+    let dialog = gtk::FileDialog::builder()
+        .title("Lưu PDF")
+        .modal(true)
+        .initial_folder(&gio::File::for_path(folder))
+        .initial_name(name)
+        .filters(&filters)
+        .default_filter(&filter)
+        .build();
+    dialog.save(Some(win), gio::Cancellable::NONE, move |res| {
+        if let Err(e) = &res {
+            if !e.matches(gtk::DialogError::Dismissed) && !e.matches(gtk::DialogError::Cancelled) {
+                eprintln!("takenote: PDF dialog error: {e}");
+            }
+        }
+        done(res.ok().and_then(|f| f.path()));
+    });
+}
+
+fn default_pdf_dir() -> PathBuf {
+    glib::user_special_dir(glib::UserDirectory::Downloads)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(glib::home_dir)
+}
+
+fn suggested_pdf_name(title: &str) -> String {
+    let clean = store::sanitize_title(title);
+    let stem = if clean.is_empty() { "takenote" } else { &clean };
+    if stem.to_ascii_lowercase().ends_with(".pdf") {
+        stem.to_string()
+    } else {
+        format!("{stem}.pdf")
+    }
+}
+
+fn ensure_pdf_extension(path: PathBuf) -> PathBuf {
+    let has_pdf = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    if has_pdf {
+        return path;
+    }
+    let mut os = path.into_os_string();
+    os.push(".pdf");
+    PathBuf::from(os)
 }
 
 /// Decoded pictures of the open page, by their link path.
@@ -99,7 +167,7 @@ impl Pictures {
     /// Pixel size of the picture, decoding it the first time. `None` if it cannot be read.
     fn size(&self, dir: &Path, link: &str) -> Option<(i32, i32)> {
         if !self.full.borrow().contains_key(link) {
-            let picture = surface_of(&dir.join(link))?;
+            let picture = paper::load_picture(&dir.join(link))?;
             self.full.borrow_mut().insert(link.to_string(), picture);
         }
         self.known(link)
@@ -133,18 +201,7 @@ impl Pictures {
     }
 }
 
-fn surface_of(path: &Path) -> Option<gtk::cairo::ImageSurface> {
-    let texture = gdk::Texture::from_filename(path).ok()?;
-    let (w, h) = (texture.width(), texture.height());
-    let format = gtk::cairo::Format::ARgb32;
-    let stride = format.stride_for_width(w as u32).ok()?;
-    let mut data = vec![0u8; stride as usize * h as usize];
-    // GDK's default download format is the premultiplied ARGB32 that Cairo wants
-    texture.download(&mut data, stride as usize);
-    gtk::cairo::ImageSurface::create_for_data(data, format, w, h, stride).ok()
-}
-
-/// Width of the writing area, where pictures are drawn.
+/// Width of the writing area, where pictures and formulas are drawn.
 fn writing_width(view: &gtk::TextView) -> i32 {
     let width = match view.width() {
         // not laid out yet: what it will be in a window of the usual size
@@ -154,10 +211,78 @@ fn writing_width(view: &gtk::TextView) -> i32 {
     width - view.left_margin() - view.right_margin()
 }
 
+fn surface_scale(widget: &impl IsA<gtk::Widget>) -> f64 {
+    widget
+        .native()
+        .and_then(|n| n.surface())
+        .map_or(1.0, |s| s.scale())
+}
+
+type FormulaKey = (String, i32, u64, (u64, u64, u64));
+
+#[derive(Clone)]
+struct Formula {
+    surface: gtk::cairo::ImageSurface,
+    logical_width: f64,
+    logical_height: f64,
+}
+
+/// Rendered display-math blocks of the open page, keyed by (tex, max_width, scale, ink).
+#[derive(Default)]
+struct Formulas {
+    cache: RefCell<HashMap<FormulaKey, Option<Formula>>>,
+}
+
+impl Formulas {
+    fn get(&self, tex: &str, max_width: i32, scale: f64, ink: (f64, f64, f64)) -> Option<Formula> {
+        let key: FormulaKey = (
+            tex.to_owned(),
+            max_width,
+            scale.to_bits(),
+            (ink.0.to_bits(), ink.1.to_bits(), ink.2.to_bits()),
+        );
+        if let Some(hit) = self.cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let made = math::render(tex, paper::math_em_px(), scale, ink, f64::from(max_width))
+            .ok()
+            .and_then(|rendered| {
+                let width = i32::try_from(rendered.width).ok()?;
+                let height = i32::try_from(rendered.height).ok()?;
+                let stride = i32::try_from(rendered.stride).ok()?;
+                let logical_width = f64::from(rendered.width) / scale;
+                let logical_height = rendered.logical_height;
+                let surface = gtk::cairo::ImageSurface::create_for_data(
+                    rendered.data,
+                    gtk::cairo::Format::ARgb32,
+                    width,
+                    height,
+                    stride,
+                )
+                .ok()?;
+                surface.set_device_scale(scale, scale);
+                Some(Formula {
+                    surface,
+                    logical_width,
+                    logical_height,
+                })
+            });
+        self.cache.borrow_mut().insert(key, made.clone());
+        made
+    }
+
+    fn clear(&self) {
+        self.cache.borrow_mut().clear();
+    }
+}
+
 struct State {
     dir: PathBuf,
     note: store::Note,
     timer: Option<glib::SourceId>,
+    status_timer: Option<glib::SourceId>,
+    /// Last folder picked in the PDF save dialog during this session.
+    pdf_dir: Option<PathBuf>,
     items: Vec<ListItem>,
     shown: Vec<PathBuf>,
     /// Notes ticked for merging; survives a change of the search text.
@@ -179,7 +304,11 @@ struct Ui {
     merge_entry: gtk::Entry,
     discard: Discard,
     open: Open,
+    choose_pdf: ChoosePdf,
     pictures: Rc<Pictures>,
+    formulas: Rc<Formulas>,
+    /// Line ranges of display-math blocks currently revealed because the cursor or selection is in them.
+    active_math: RefCell<Vec<(usize, usize)>>,
     /// Counts the pages loaded, so that a slow paste does not land on another page.
     page: Cell<u32>,
     rename_bar: gtk::Box,
@@ -189,6 +318,8 @@ struct Ui {
     /// Line height GTK actually used, learned after the first layout (overrides the Pango estimate).
     h_learned: Cell<Option<i32>>,
     loading: Cell<bool>,
+    /// True while the PDF save dialog is open, so Esc and the toggle key never drop the page.
+    exporting: Cell<bool>,
     /// True while the input method holds an uncommitted word (preedit) in the focused field.
     composing: Cell<bool>,
     st: RefCell<State>,
@@ -231,6 +362,10 @@ fn content(ui: &Ui) -> String {
 }
 
 fn set_status(ui: &Ui, msg: Option<&str>) {
+    if let Some(id) = ui.st.borrow_mut().status_timer.take() {
+        id.remove();
+    }
+    ui.status.remove_css_class("ok");
     match msg {
         Some(m) => {
             ui.status.set_label(m);
@@ -240,9 +375,26 @@ fn set_status(ui: &Ui, msg: Option<&str>) {
     }
 }
 
+fn flash_status(ui: &Rc<Ui>, msg: &str) {
+    if let Some(id) = ui.st.borrow_mut().status_timer.take() {
+        id.remove();
+    }
+    ui.status.add_css_class("ok");
+    ui.status.set_label(msg);
+    ui.status.set_visible(true);
+    let u = ui.clone();
+    let id = glib::timeout_add_local_once(Duration::from_millis(STATUS_CLEAR_MS), move || {
+        u.st.borrow_mut().status_timer = None;
+        u.status.remove_css_class("ok");
+        u.status.set_visible(false);
+    });
+    ui.st.borrow_mut().status_timer = Some(id);
+}
+
 fn load_text(ui: &Ui, text: &str) {
     ui.page.set(ui.page.get().wrapping_add(1));
     ui.pictures.clear();
+    ui.formulas.clear();
     // a picture needs a newline after it to get its room, and a line to type on
     let ends_in_picture = text
         .rsplit('\n')
@@ -257,9 +409,9 @@ fn load_text(ui: &Ui, text: &str) {
     ui.buf.set_enable_undo(false);
     ui.buf.set_text(&text);
     ui.buf.set_enable_undo(true);
+    ui.buf.place_cursor(&ui.buf.start_iter());
     ui.loading.set(false);
     restyle(ui);
-    ui.buf.place_cursor(&ui.buf.start_iter());
     ui.sw.vadjustment().set_value(0.0);
 }
 
@@ -302,10 +454,36 @@ fn rows_tag(buf: &gtk::TextBuffer, tags: &Tags, rows: i32) -> gtk::TextTag {
         .clone()
 }
 
-/// Bold the text between `**` pairs, hide the markers, blank the separator and picture lines.
-/// `rows_of` says how tall the picture of a link is, `None` if it cannot be read.
+fn selection_lines(buf: &gtk::TextBuffer) -> (usize, usize) {
+    let a = buf.iter_at_mark(&buf.get_insert()).line() as usize;
+    let b = buf.iter_at_mark(&buf.selection_bound()).line() as usize;
+    (a.min(b), a.max(b))
+}
+
+fn block_active(block: &math::Block, (sel_lo, sel_hi): (usize, usize)) -> bool {
+    block.first_line <= sel_hi && sel_lo <= block.last_line
+}
+
+fn active_math_ranges(buf: &gtk::TextBuffer, blocks: &[math::Block]) -> Vec<(usize, usize)> {
+    let sel = selection_lines(buf);
+    blocks
+        .iter()
+        .filter(|b| block_active(b, sel))
+        .map(|b| (b.first_line, b.last_line))
+        .collect()
+}
+
+/// Bold the text between `**` pairs, hide the markers, blank separator, picture and display-math
+/// lines. `rows_of` says how tall the picture of a link is; `math_rows_of` says how many ruled rows
+/// a rendered display-math block takes, `None` if it failed to render. Returns the line ranges of
+/// math blocks left visible because the cursor or selection is inside them.
 /// Whole-buffer rescan: notes are short.
-fn style(buf: &gtk::TextBuffer, tags: &Tags, rows_of: &dyn Fn(&str) -> Option<i32>) {
+fn style(
+    buf: &gtk::TextBuffer,
+    tags: &Tags,
+    rows_of: &dyn Fn(&str) -> Option<i32>,
+    math_rows_of: &dyn Fn(&math::Block) -> Option<i32>,
+) -> Vec<(usize, usize)> {
     let (s, e) = buf.bounds();
     for tag in [&tags.bold, &tags.marker, &tags.hidden, &tags.separator] {
         buf.remove_tag(tag, &s, &e);
@@ -314,8 +492,64 @@ fn style(buf: &gtk::TextBuffer, tags: &Tags, rows_of: &dyn Fn(&str) -> Option<i3
         buf.remove_tag(tag, &s, &e);
     }
     let text = buffer_text(buf);
+    let blocks = math::blocks(&text);
+    let sel = selection_lines(buf);
+    let mut line_offsets = Vec::new();
     let mut base = 0usize;
     for line in text.split('\n') {
+        let len = line.chars().count();
+        line_offsets.push((base, len));
+        base += len + 1;
+    }
+    let total_chars = buf.char_count();
+    let mut active = Vec::new();
+    for block in &blocks {
+        if block_active(block, sel) {
+            active.push((block.first_line, block.last_line));
+            continue;
+        }
+        match math_rows_of(block) {
+            Some(rows) => {
+                for &(lbase, llen) in &line_offsets[block.first_line..=block.last_line] {
+                    if llen > 0 {
+                        buf.apply_tag(
+                            &tags.separator,
+                            &buf.iter_at_offset(lbase as i32),
+                            &buf.iter_at_offset((lbase + llen) as i32),
+                        );
+                    }
+                }
+                let source_lines = (block.last_line - block.first_line + 1) as i32;
+                let extra = rows - source_lines;
+                if extra > 0 {
+                    let (lbase, llen) = line_offsets[block.last_line];
+                    // up to and including the newline: GTK spaces a line by its first visible char
+                    let tag = rows_tag(buf, tags, extra + 1);
+                    let end = ((lbase + llen + 1) as i32).min(total_chars);
+                    buf.apply_tag(
+                        &tag,
+                        &buf.iter_at_offset(lbase as i32),
+                        &buf.iter_at_offset(end),
+                    );
+                }
+            }
+            // a formula that fails to parse or lay out stays readable, dimmed like a missing picture
+            None => {
+                let (sbase, _) = line_offsets[block.first_line];
+                let (ebase, elen) = line_offsets[block.last_line];
+                buf.apply_tag(
+                    &tags.marker,
+                    &buf.iter_at_offset(sbase as i32),
+                    &buf.iter_at_offset((ebase + elen) as i32),
+                );
+            }
+        }
+    }
+    for (line_idx, line) in text.split('\n').enumerate() {
+        if math::in_block(&blocks, line_idx) {
+            continue;
+        }
+        let (base, _) = line_offsets[line_idx];
         let chars: Vec<char> = line.chars().collect();
         if store::parse_separator(line).is_some() {
             let end = buf.iter_at_offset((base + chars.len()) as i32);
@@ -328,7 +562,8 @@ fn style(buf: &gtk::TextBuffer, tags: &Tags, rows_of: &dyn Fn(&str) -> Option<i3
                     buf.apply_tag(&tags.separator, &at(0), &at(chars.len()));
                     // up to and including the newline: GTK spaces a line by its first visible char
                     let tag = rows_tag(buf, tags, rows);
-                    buf.apply_tag(&tag, &at(0), &at(chars.len() + 1));
+                    let end = ((base + chars.len() + 1) as i32).min(total_chars);
+                    buf.apply_tag(&tag, &at(0), &buf.iter_at_offset(end));
                 }
                 // a missing picture stays readable as its link
                 None => buf.apply_tag(&tags.marker, &at(0), &at(chars.len())),
@@ -344,18 +579,33 @@ fn style(buf: &gtk::TextBuffer, tags: &Tags, rows_of: &dyn Fn(&str) -> Option<i3
                 buf.apply_tag(&tags.bold, &at(a), &at(b));
             }
         }
-        base += chars.len() + 1;
     }
+    active
 }
 
 fn restyle(ui: &Ui) {
     let dir = ui.st.borrow().note.dir().to_path_buf();
     let width = writing_width(&ui.view);
-    style(&ui.buf, &ui.tags, &|link| {
-        ui.pictures
-            .size(&dir, link)
-            .map(|(w, h)| paper::image_rows(width, w, h))
-    });
+    let scale = surface_scale(&ui.paper);
+    let ink = paper::rgb(paper::INK_HEX);
+    let active = style(
+        &ui.buf,
+        &ui.tags,
+        &|link| {
+            ui.pictures
+                .size(&dir, link)
+                .map(|(w, h)| paper::image_rows(width, w, h))
+        },
+        &|block| {
+            ui.formulas.get(&block.tex, width, scale, ink).map(|f| {
+                paper::math_rows(
+                    (block.last_line - block.first_line + 1) as i32,
+                    f.logical_height,
+                )
+            })
+        },
+    );
+    *ui.active_math.borrow_mut() = active;
     redraw_paper(&ui.paper);
 }
 
@@ -388,8 +638,13 @@ fn visible_paragraphs(view: &gtk::TextView, bottom: f64) -> Vec<(f64, f64)> {
 
 fn draw_separators(cr: &gtk::cairo::Context, view: &gtk::TextView, width: f64) {
     let buf = view.buffer();
+    let raw = buffer_text(&buf);
+    let blocks = math::blocks(&raw);
     let year = current_year();
-    for (line, text) in buffer_text(&buf).split('\n').enumerate() {
+    for (line, text) in raw.split('\n').enumerate() {
+        if math::in_block(&blocks, line) {
+            continue;
+        }
         let Some(stamp) = store::parse_separator(text) else {
             continue;
         };
@@ -410,12 +665,14 @@ fn draw_pictures(
     pictures: &Pictures,
 ) {
     let buf = view.buffer();
+    let raw = buffer_text(&buf);
+    let blocks = math::blocks(&raw);
     let width = writing_width(view);
-    let scale = paper_area
-        .native()
-        .and_then(|n| n.surface())
-        .map_or(1.0, |s| s.scale());
-    for (line, text) in buffer_text(&buf).split('\n').enumerate() {
+    let scale = surface_scale(paper_area);
+    for (line, text) in raw.split('\n').enumerate() {
+        if math::in_block(&blocks, line) {
+            continue;
+        }
         let Some(link) = store::parse_image(text) else {
             continue;
         };
@@ -432,6 +689,54 @@ fn draw_pictures(
             continue;
         };
         paper::draw_image(cr, &picture, at.x() as f64, at.y() as f64);
+    }
+}
+
+fn draw_math(
+    cr: &gtk::cairo::Context,
+    view: &gtk::TextView,
+    paper_area: &gtk::DrawingArea,
+    formulas: &Formulas,
+) {
+    let buf = view.buffer();
+    let raw = buffer_text(&buf);
+    let blocks = math::blocks(&raw);
+    if blocks.is_empty() {
+        return;
+    }
+    let sel = selection_lines(&buf);
+    let width = writing_width(view);
+    let scale = surface_scale(paper_area);
+    let ink = paper::rgb(paper::INK_HEX);
+    let paper_h = paper_area.height() as f64;
+    let snap = |v: f64| (v * scale).round() / scale;
+    for block in &blocks {
+        if block_active(block, sel) {
+            continue;
+        }
+        let Some(formula) = formulas.get(&block.tex, width, scale, ink) else {
+            continue;
+        };
+        let (Some(start), Some(end)) = (
+            buf.iter_at_line(block.first_line as i32),
+            buf.iter_at_line(block.last_line as i32),
+        ) else {
+            continue;
+        };
+        let (y_first, _) = view.line_yrange(&start);
+        let (y_last, h_last) = view.line_yrange(&end);
+        let block_h = (y_last + h_last - y_first) as f64;
+        let (_, top) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, y_first);
+        let corner = gtk::graphene::Point::new(view.left_margin() as f32, top as f32);
+        let Some(at) = view.compute_point(paper_area, &corner) else {
+            continue;
+        };
+        if at.y() as f64 + block_h < 0.0 || at.y() as f64 > paper_h {
+            continue;
+        }
+        let x = snap(at.x() as f64 + ((width as f64 - formula.logical_width) / 2.0).max(0.0));
+        let y = snap(at.y() as f64 + ((block_h - formula.logical_height) / 2.0).max(0.0));
+        paper::draw_image(cr, &formula.surface, x, y);
     }
 }
 
@@ -783,7 +1088,7 @@ fn overlay_open(ui: &Ui) -> bool {
 }
 
 fn new_page(ui: &Rc<Ui>) -> bool {
-    if !flush(ui) {
+    if ui.exporting.get() || !flush(ui) {
         return false;
     }
     blank_page(ui);
@@ -822,7 +1127,7 @@ fn refresh_page(ui: &Rc<Ui>) {
 }
 
 fn open_path(ui: &Rc<Ui>, path: &Path) -> bool {
-    if !flush(ui) {
+    if ui.exporting.get() || !flush(ui) {
         return false;
     }
     match store::Note::open(path) {
@@ -860,7 +1165,7 @@ fn present(ui: &Rc<Ui>) {
 
 /// Saves and hides. Stays on screen, and says so, if the note cannot be saved.
 fn hide(ui: &Rc<Ui>) -> bool {
-    if !flush(ui) {
+    if ui.exporting.get() || !flush(ui) {
         return false;
     }
     close_overlays(ui);
@@ -871,6 +1176,10 @@ fn hide(ui: &Rc<Ui>) -> bool {
 /// `takenote` with no arguments: hidden -> show the same page; visible and focused -> hide; visible
 /// elsewhere -> focus. Only `Esc` (and `Ctrl+N`) start a new page.
 fn toggle(ui: &Rc<Ui>) {
+    if ui.exporting.get() {
+        ui.win.present();
+        return;
+    }
     if !ui.win.is_visible() {
         refresh_page(ui);
         present(ui);
@@ -924,7 +1233,64 @@ fn act_redo(ui: &Rc<Ui>) {
     }
 }
 
+fn act_export_pdf(ui: &Rc<Ui>) {
+    if overlay_open(ui) || ui.exporting.get() {
+        return;
+    }
+    // Save the Markdown note now; still export from the buffer even if the write fails.
+    let _ = flush(ui);
+    let text = content(ui);
+    let (notes_dir, title, created, folder) = {
+        let st = ui.st.borrow();
+        let title = st
+            .note
+            .file_title()
+            .map(|t| store::strip_collision(&t).to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| store::title_of(&text));
+        let created = search::label(st.note.stamp(), 0);
+        let folder = st
+            .pdf_dir
+            .clone()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(default_pdf_dir);
+        (st.note.dir().to_path_buf(), title, created, folder)
+    };
+    let initial_name = suggested_pdf_name(&title);
+    ui.exporting.set(true);
+    let u = ui.clone();
+    (ui.choose_pdf)(
+        &ui.win,
+        &folder,
+        &initial_name,
+        Box::new(move |picked| {
+            u.exporting.set(false);
+            let Some(path) = picked else {
+                return;
+            };
+            let out = ensure_pdf_extension(path);
+            if let Some(parent) = out.parent().filter(|p| p.is_dir()) {
+                u.st.borrow_mut().pdf_dir = Some(parent.to_path_buf());
+            }
+            let meta = pdf::Meta {
+                title: &title,
+                created: &created,
+            };
+            match pdf::export(&text, &notes_dir, &meta, &out) {
+                Ok(_) => flash_status(&u, "Đã lưu PDF"),
+                Err(e) => {
+                    eprintln!("takenote: PDF export failed: {e}");
+                    set_status(&u, Some("Chưa xuất được PDF"));
+                }
+            }
+        }),
+    );
+}
+
 fn on_escape(ui: &Rc<Ui>) {
+    if ui.exporting.get() {
+        return;
+    }
     if ui.list_panel.get_visible() && ui.merge_entry.get_visible() {
         // cancel naming only: the list and its ticks stay
         ui.merge_entry.set_visible(false);
@@ -1099,6 +1465,9 @@ fn open_row(ui: &Rc<Ui>, index: i32) {
 }
 
 fn show_list(ui: &Rc<Ui>) {
+    if ui.exporting.get() {
+        return;
+    }
     if ui.list_panel.get_visible() {
         on_escape(ui);
         return;
@@ -1126,6 +1495,9 @@ fn show_list(ui: &Rc<Ui>) {
 }
 
 fn show_rename(ui: &Rc<Ui>) {
+    if ui.exporting.get() {
+        return;
+    }
     if ui.rename_bar.get_visible() {
         on_escape(ui);
         return;
@@ -1189,7 +1561,13 @@ fn paper_entry(placeholder: &str) -> gtk::Entry {
     e
 }
 
-fn build(app: &gtk::Application, dir: PathBuf, discard: Discard, open: Open) -> Rc<Ui> {
+fn build(
+    app: &gtk::Application,
+    dir: PathBuf,
+    discard: Discard,
+    open: Open,
+    choose_pdf: ChoosePdf,
+) -> Rc<Ui> {
     install_css();
 
     let buf = gtk::TextBuffer::new(None);
@@ -1227,12 +1605,14 @@ fn build(app: &gtk::Application, dir: PathBuf, discard: Discard, open: Open) -> 
         .vexpand(true)
         .build();
     let pictures = Rc::new(Pictures::default());
+    let formulas = Rc::new(Formulas::default());
     // Bare paper (the margin and the edges) is a handle for moving the note.
     paper_area.set_cursor_from_name(Some("grab"));
     {
         let g = geom.clone();
         let text = view.downgrade();
         let shown = pictures.clone();
+        let math_shown = formulas.clone();
         paper_area.set_draw_func(move |area, cr, w, h| {
             let view = text.upgrade();
             let paragraphs = view
@@ -1243,6 +1623,7 @@ fn build(app: &gtk::Application, dir: PathBuf, discard: Discard, open: Open) -> 
             if let Some(view) = view {
                 draw_separators(cr, &view, w as f64);
                 draw_pictures(cr, &view, area, &shown);
+                draw_math(cr, &view, area, &math_shown);
             }
         });
         let pa = paper_area.clone();
@@ -1343,7 +1724,10 @@ fn build(app: &gtk::Application, dir: PathBuf, discard: Discard, open: Open) -> 
         merge_entry,
         discard,
         open,
+        choose_pdf,
         pictures,
+        formulas,
+        active_math: RefCell::new(Vec::new()),
         page: Cell::new(0),
         rename_bar,
         rename_entry,
@@ -1351,11 +1735,14 @@ fn build(app: &gtk::Application, dir: PathBuf, discard: Discard, open: Open) -> 
         geom,
         h_learned: Cell::new(None),
         loading: Cell::new(false),
+        exporting: Cell::new(false),
         composing: Cell::new(false),
         st: RefCell::new(State {
             note: store::Note::blank(dir.clone(), now_stamp()),
             dir,
             timer: None,
+            status_timer: None,
+            pdf_dir: None,
             items: Vec::new(),
             shown: Vec::new(),
             picked: Vec::new(),
@@ -1370,6 +1757,21 @@ fn build(app: &gtk::Application, dir: PathBuf, discard: Discard, open: Open) -> 
             }
             restyle(&u);
             schedule_save(&u);
+        });
+        let u = ui.clone();
+        ui.buf.connect_mark_set(move |buf, _, mark| {
+            if u.loading.get() {
+                return;
+            }
+            if !matches!(mark.name().as_deref(), Some("insert" | "selection_bound")) {
+                return;
+            }
+            let text = buffer_text(buf);
+            let blocks = math::blocks(&text);
+            let active = active_math_ranges(buf, &blocks);
+            if active != *u.active_math.borrow() {
+                restyle(&u);
+            }
         });
     }
     {
@@ -1453,9 +1855,14 @@ fn build(app: &gtk::Application, dir: PathBuf, discard: Discard, open: Open) -> 
         let u = ui.clone();
         ui.view
             .connect_paste_clipboard(move |view| paste_picture(&u, view));
-        // pictures follow the width of the note; restyle after GTK has finished this layout
+        // pictures and formulas follow the width and scale of the note; restyle after GTK finishes layout
         let u = ui.clone();
         ui.paper.connect_resize(move |_, _, _| {
+            let u = u.clone();
+            glib::idle_add_local_once(move || restyle(&u));
+        });
+        let u = ui.clone();
+        ui.paper.connect_scale_factor_notify(move |_| {
             let u = u.clone();
             glib::idle_add_local_once(move || restyle(&u));
         });
@@ -1549,12 +1956,13 @@ fn install_drag_to_move(win: &gtk::ApplicationWindow, view: &gtk::TextView) {
 
 fn register_actions(app: &gtk::Application, ui: &Rc<Ui>) {
     type Handler = fn(&Rc<Ui>);
-    let defs: [(&str, &[&str], Handler); 8] = [
+    let defs: [(&str, &[&str], Handler); 9] = [
         ("toggle-bold", &["<Control>b"], act_bold),
         ("delete-line", &["<Control><Shift>k"], act_delete_line),
         ("show-list", &["<Control>k"], show_list),
         ("rename", &["<Control>r"], show_rename),
         ("new-page", &["<Control>n"], act_new_page),
+        ("export-pdf", &["<Control>s"], act_export_pdf),
         ("escape", &[], on_escape),
         ("undo", &["<Control>z"], act_undo),
         ("redo", &["<Control><Shift>z", "<Control>y"], act_redo),
@@ -1610,7 +2018,13 @@ pub fn run() -> glib::ExitCode {
         app.connect_startup(move |app| {
             // Stay alive with no window showing; the window is built once and hidden.
             std::mem::forget(app.hold());
-            let ui = build(app, notes_dir(), Box::new(trash), Box::new(open_in_browser));
+            let ui = build(
+                app,
+                notes_dir(),
+                Box::new(trash),
+                Box::new(open_in_browser),
+                Box::new(choose_pdf_dialog),
+            );
             let _ = cell.set(ui);
         });
     }
@@ -1628,6 +2042,34 @@ pub fn run() -> glib::ExitCode {
 mod tests {
     use super::*;
 
+    fn no_pdf_chooser() -> ChoosePdf {
+        Box::new(|_, _, _, done| done(None))
+    }
+
+    #[test]
+    fn pdf_name_and_extension_helpers() {
+        assert_eq!(suggested_pdf_name("Đạo hàm theo b"), "Đạo hàm theo b.pdf");
+        assert_eq!(suggested_pdf_name("  "), "takenote.pdf");
+        assert_eq!(suggested_pdf_name("report.PDF"), "report.PDF");
+        assert_eq!(suggested_pdf_name("a/b **c**"), "a b c.pdf");
+        assert_eq!(
+            ensure_pdf_extension(PathBuf::from("/tmp/note")),
+            PathBuf::from("/tmp/note.pdf")
+        );
+        assert_eq!(
+            ensure_pdf_extension(PathBuf::from("/tmp/bai 1.2")),
+            PathBuf::from("/tmp/bai 1.2.pdf")
+        );
+        assert_eq!(
+            ensure_pdf_extension(PathBuf::from("/tmp/note.pdf")),
+            PathBuf::from("/tmp/note.pdf")
+        );
+        assert_eq!(
+            ensure_pdf_extension(PathBuf::from("/tmp/note.PDF")),
+            PathBuf::from("/tmp/note.PDF")
+        );
+    }
+
     // One GTK test function: GTK must stay on one thread. Skipped where there is no display (CI).
     #[test]
     fn gtk_behaviour() {
@@ -1640,6 +2082,176 @@ mod tests {
         ticked_notes_are_merged_through_the_list();
         a_pasted_picture_is_filed_and_deleted_whole();
         the_page_stays_until_escape();
+        display_math_renders_reveals_and_keeps_source();
+        ctrl_s_exports_pdf_remembers_folder_and_handles_cancel_and_errors();
+    }
+
+    fn ctrl_s_exports_pdf_remembers_folder_and_handles_cancel_and_errors() {
+        let dir = std::env::temp_dir().join(format!("takenote-pdf-ui-{}", std::process::id()));
+        let out_dir = dir.join("exports");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let app = gtk::Application::builder()
+            .application_id("io.github.kiet-ta.takenote.PdfExport")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+
+        type Pending = Rc<RefCell<Option<Box<dyn FnOnce(Option<PathBuf>)>>>>;
+        let seen: Rc<RefCell<Vec<(PathBuf, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let pending: Pending = Rc::new(RefCell::new(None));
+        let chooser: ChoosePdf = {
+            let seen = seen.clone();
+            let pending = pending.clone();
+            Box::new(move |_, folder, name, done| {
+                seen.borrow_mut()
+                    .push((folder.to_path_buf(), name.to_string()));
+                *pending.borrow_mut() = Some(done);
+            })
+        };
+        let ui = build(
+            &app,
+            dir.clone(),
+            Box::new(|_| Ok(())),
+            Box::new(|_| Ok(())),
+            chooser,
+        );
+        let note =
+            "Đạo hàm theo b\n\\[\n\\frac{\\partial L}{\\partial b}=2(wx+b-y)\n\\]\n**Ghi chú**";
+        ui.buf.set_text(note);
+
+        // 1. Ctrl+S flushes the Markdown note and opens the chooser with suggested name
+        act_export_pdf(&ui);
+        assert!(ui.exporting.get());
+        assert_eq!(store::list(&dir).len(), 1);
+        assert_eq!(seen.borrow().len(), 1);
+        assert_eq!(seen.borrow()[0].1, "Đạo hàm theo b.pdf");
+
+        // While the dialog is open, Esc and toggle must not drop or hide the page
+        on_escape(&ui);
+        assert_eq!(content(&ui), note);
+        assert!(!hide(&ui));
+        toggle(&ui);
+        assert_eq!(content(&ui), note);
+
+        // 2. Cancelling creates no PDF and leaves the page intact
+        pending.borrow_mut().take().unwrap()(None);
+        assert!(!ui.exporting.get());
+        assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0);
+        assert_eq!(content(&ui), note);
+
+        // 3. Picking a path without .pdf appends .pdf, writes a valid PDF, shows "Đã lưu PDF"
+        act_export_pdf(&ui);
+        let chosen = out_dir.join("bai 1.2");
+        pending.borrow_mut().take().unwrap()(Some(chosen));
+        let written = out_dir.join("bai 1.2.pdf");
+        assert!(written.exists());
+        assert!(std::fs::read(&written).unwrap().starts_with(b"%PDF-"));
+        assert!(ui.status.get_visible());
+        assert_eq!(ui.status.label(), "Đã lưu PDF");
+
+        // 4. Next Ctrl+S in the same session remembers the chosen folder
+        act_export_pdf(&ui);
+        assert_eq!(seen.borrow().last().unwrap().0, out_dir);
+
+        // 5. Write error (target is a directory) shows "Chưa xuất được PDF" and keeps note text
+        let bad_target = out_dir.join("blocked.pdf");
+        std::fs::create_dir(&bad_target).unwrap();
+        pending.borrow_mut().take().unwrap()(Some(bad_target));
+        assert!(ui.status.get_visible());
+        assert_eq!(ui.status.label(), "Chưa xuất được PDF");
+        assert_eq!(content(&ui), note);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn display_math_renders_reveals_and_keeps_source() {
+        let dir = std::env::temp_dir().join(format!("takenote-math-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = gtk::Application::builder()
+            .application_id("io.github.kiet-ta.takenote.Math")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let ui = build(
+            &app,
+            dir.clone(),
+            Box::new(|_| Ok(())),
+            Box::new(|_| Ok(())),
+            no_pdf_chooser(),
+        );
+        let visible = || {
+            let (s, e) = ui.buf.bounds();
+            ui.buf.text(&s, &e, false).to_string()
+        };
+
+        // 1. Multi-line \[ ... \] block hides source when cursor is outside, reveals when cursor enters
+        let note = "Tiêu đề\n\\[\n\\frac{\\partial L}{\\partial b}\n=2(wx+b-y)\n\\]\nDòng dưới";
+        load_text(&ui, note);
+        assert_eq!(content(&ui), note);
+        // Cursor starts on line 0: lines 1..=4 are hidden (only their newlines stay visible)
+        assert_eq!(visible(), "Tiêu đề\n\n\n\n\nDòng dưới");
+
+        // Move cursor into the block (line 2): raw source becomes visible
+        let line2 = ui.buf.iter_at_line(2).unwrap();
+        ui.buf.place_cursor(&line2);
+        assert_eq!(visible(), note);
+
+        // Deleting one line inside the block deletes only that line, not the whole block
+        act_delete_line(&ui);
+        assert_eq!(content(&ui), "Tiêu đề\n\\[\n=2(wx+b-y)\n\\]\nDòng dưới");
+        // Undo restores it
+        act_undo(&ui);
+        assert_eq!(content(&ui), note);
+
+        // Move cursor back outside (line 5): hidden again
+        let line5 = ui.buf.iter_at_line(5).unwrap();
+        ui.buf.place_cursor(&line5);
+        assert_eq!(visible(), "Tiêu đề\n\n\n\n\nDòng dưới");
+
+        // 2. Single-line $$ fraction needs extra rows below (pixels-below-lines > 0)
+        let single = "Trước\n$$ \\frac{\\partial L}{\\partial b} = 2(wx+b-y) $$\nSau";
+        load_text(&ui, single);
+        assert_eq!(visible(), "Trước\n\nSau");
+        let math_nl = ui.buf.iter_at_line(2).unwrap();
+        let mut prev = math_nl;
+        prev.backward_char(); // the '\n' at the end of line 1
+        let extra = prev.tags().iter().map(|t| t.pixels_below_lines()).max();
+        assert!(
+            extra.is_some_and(|px| px >= paper::pitch()),
+            "expected extra row(s) below single-line fraction, got {extra:?}"
+        );
+        // Moving cursor onto line 1 clears the extra spacing and shows the source
+        ui.buf.place_cursor(&ui.buf.iter_at_line(1).unwrap());
+        assert_eq!(visible(), single);
+        let mut prev = ui.buf.iter_at_line(2).unwrap();
+        prev.backward_char();
+        assert_eq!(
+            prev.tags()
+                .iter()
+                .map(|t| t.pixels_below_lines())
+                .max()
+                .unwrap_or(0),
+            0
+        );
+
+        // 3. Parse error keeps source visible with the dimmed marker tag (never drops text)
+        let broken = "Trước\n\\[\n\\frac{x\n\\]\nSau";
+        load_text(&ui, broken);
+        assert_eq!(content(&ui), broken);
+        assert_eq!(visible(), broken);
+        assert!(ui.buf.iter_at_line(2).unwrap().has_tag(&ui.tags.marker));
+        // Entering the broken block removes the dim tag so it edits as normal text
+        ui.buf.place_cursor(&ui.buf.iter_at_line(2).unwrap());
+        assert!(!ui.buf.iter_at_line(2).unwrap().has_tag(&ui.tags.marker));
+
+        // 4. `**` inside a math block is not styled as bold
+        let stars = "Trước\n\\[\n\\text{**bold**}\n\\]\nSau";
+        load_text(&ui, stars);
+        ui.buf.place_cursor(&ui.buf.iter_at_line(2).unwrap());
+        assert_eq!(visible(), stars);
+        assert!(!ui.buf.iter_at_line(2).unwrap().has_tag(&ui.tags.bold));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn the_page_stays_until_escape() {
@@ -1655,6 +2267,7 @@ mod tests {
             dir.clone(),
             Box::new(|_| Ok(())),
             Box::new(|_| Ok(())),
+            no_pdf_chooser(),
         );
         // hidden with the toggle key: the same page comes back
         ui.buf.insert_at_cursor("giữ lại");
@@ -1705,6 +2318,7 @@ mod tests {
             dir.clone(),
             Box::new(|_| Ok(())),
             Box::new(|_| Ok(())),
+            no_pdf_chooser(),
         );
         // 560x290 px: 145 px tall in the 280 px writing width, so 5 rows
         let (w, h) = (560, 290);
@@ -1764,7 +2378,7 @@ mod tests {
         let text = format!("ab\n{sep}\ncd");
         let set = |cursor: i32| {
             buf.set_text(&text);
-            style(&buf, &tags, &|_| None);
+            style(&buf, &tags, &|_| None, &|_| None);
             buf.place_cursor(&buf.iter_at_offset(0));
             buf.place_cursor(&buf.iter_at_offset(cursor));
         };
@@ -1804,7 +2418,13 @@ mod tests {
         let discard: Discard = Box::new(move |p| {
             std::fs::rename(p, to.join(p.file_name().unwrap())).map_err(|e| e.to_string())
         });
-        let ui = build(&app, dir.clone(), discard, Box::new(|_| Ok(())));
+        let ui = build(
+            &app,
+            dir.clone(),
+            discard,
+            Box::new(|_| Ok(())),
+            no_pdf_chooser(),
+        );
         let tick = |row: i32| {
             ui.list_box
                 .row_at_index(row)
@@ -1853,7 +2473,7 @@ mod tests {
         install_marker_guards(&view);
         let set = |text: &str, cursor: i32| {
             buf.set_text(text);
-            style(&buf, &tags, &|_| None);
+            style(&buf, &tags, &|_| None, &|_| None);
             buf.place_cursor(&buf.iter_at_offset(cursor));
         };
         let visible = || {

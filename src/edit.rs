@@ -1,5 +1,6 @@
 //! Text edits as pure functions over char indices (GTK buffer offsets are char offsets).
 
+use crate::math;
 use crate::store::{parse_image, parse_separator};
 
 /// "Replace chars [start, end) of the original with `text`, then select `sel` (new coordinates)."
@@ -79,19 +80,30 @@ pub fn toggle_bold(chars: &[char], a: usize, b: usize) -> Replace {
     }
 }
 
+fn math_blocks_of(chars: &[char]) -> Vec<math::Block> {
+    if !chars.contains(&'$') && !chars.contains(&'\\') {
+        return Vec::new();
+    }
+    let text: String = chars.iter().collect();
+    math::blocks(&text)
+}
+
 /// The `**…**` pairs that have text inside, in buffer offsets. Their markers are hidden on screen;
 /// an empty `****` stays visible so there is something to type into.
 pub fn hidden_pairs(chars: &[char]) -> Vec<Span> {
+    let math_blocks = math_blocks_of(chars);
     let mut out = Vec::new();
     let mut base = 0;
-    for line in chars.split(|&c| c == '\n') {
-        for sp in bold_spans(line) {
-            let (a, b) = sp.inner();
-            if b > a {
-                out.push(Span {
-                    open: (base + sp.open.0, base + sp.open.1),
-                    close: (base + sp.close.0, base + sp.close.1),
-                });
+    for (line_idx, line) in chars.split(|&c| c == '\n').enumerate() {
+        if !math::in_block(&math_blocks, line_idx) {
+            for sp in bold_spans(line) {
+                let (a, b) = sp.inner();
+                if b > a {
+                    out.push(Span {
+                        open: (base + sp.open.0, base + sp.open.1),
+                        close: (base + sp.close.0, base + sp.close.1),
+                    });
+                }
             }
         }
         base += line.len() + 1;
@@ -108,10 +120,11 @@ fn is_hidden(pairs: &[Span], i: usize) -> bool {
 /// Lines that are shown as one block (a separator of a merged note, or a picture), as [start, end)
 /// offsets with the newline not included.
 pub fn block_lines(chars: &[char]) -> Vec<(usize, usize)> {
+    let math_blocks = math_blocks_of(chars);
     let mut out = Vec::new();
     let mut base = 0;
-    for line in chars.split(|&c| c == '\n') {
-        if matches!(line.first(), Some('-' | '!')) {
+    for (line_idx, line) in chars.split(|&c| c == '\n').enumerate() {
+        if !math::in_block(&math_blocks, line_idx) && matches!(line.first(), Some('-' | '!')) {
             let text: String = line.iter().collect();
             if parse_separator(&text).is_some() || parse_image(&text).is_some() {
                 out.push((base, base + line.len()));
@@ -227,6 +240,10 @@ pub fn delete_range(chars: &[char], a: usize, b: usize) -> Option<Replace> {
 
 /// True when `pos` is the first char of the closing marker of a `**…**` pair on its own line.
 fn closes_pair_at(chars: &[char], pos: usize) -> bool {
+    let line_idx = chars[..pos].iter().filter(|&&c| c == '\n').count();
+    if math::in_block(&math_blocks_of(chars), line_idx) {
+        return false;
+    }
     let start = chars[..pos]
         .iter()
         .rposition(|&x| x == '\n')
@@ -628,5 +645,21 @@ mod tests {
         assert_eq!(once, "một **hai** ba");
         let r2 = toggle_bold(&c(&once), r1.sel.0, r1.sel.1);
         assert_eq!(apply(&once, &r2), t);
+    }
+
+    #[test]
+    fn math_blocks_are_neither_bold_nor_atomic_block_lines() {
+        let t = "trước\n\\[\na **b** c\n\\]\nsau";
+        let ch = c(t);
+        assert!(hidden_pairs(&ch).is_empty());
+        assert!(block_lines(&ch).is_empty());
+        assert!(!needs_guard(&ch));
+        assert_eq!(off_block(&ch, 9, true), None);
+        // deleting one line inside a math block removes only that line
+        let r = delete_line(&ch, 9);
+        assert_eq!(apply(t, &r), "trước\n\\[\n\\]\nsau");
+        // single-line $$ block also suppresses bold
+        let one = c("$$ a **b** c $$");
+        assert!(hidden_pairs(&one).is_empty());
     }
 }

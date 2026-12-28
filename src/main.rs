@@ -1,6 +1,8 @@
 mod edit;
+pub mod math;
 mod merge;
 mod paper;
+pub mod pdf;
 mod search;
 mod store;
 mod ui;

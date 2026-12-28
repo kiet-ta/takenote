@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Display math: `\[…\]` and `$$…$$` blocks render offline on the ruled paper via RaTeX (with Vietnamese diacritics preserved in `\text{…}`), aligned to whole ruled rows so text below stays on the lines. Moving the cursor or selection into a block reveals its LaTeX source for editing; syntax errors stay visible and dimmed; `.md` files are unchanged.
+- PDF export: `Ctrl+S` flushes the note and opens a "Lưu PDF" Save dialog (suggesting `<title>.pdf`, starting in Downloads and remembering the last folder for the session) to export a clean A4 PDF with copyable Vietnamese text, bold runs, dated dividers, images and vector formulas.
+
 ## [0.2.0] - 2026-12-19
 
 ### Added

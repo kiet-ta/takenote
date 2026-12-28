@@ -1,6 +1,7 @@
 //! Geometry and drawing of the ruled paper (frame, paper, rules, red margin).
 
-use gtk4::cairo;
+use gtk4::{cairo, gdk, prelude::*};
+use std::path::Path;
 
 pub const FONT_PX: f64 = 16.0;
 /// Frame thickness: the reference picture had 8px (of 351px); halved to 4px on request, then thinned to 2px.
@@ -29,12 +30,33 @@ const SEPARATOR_FONT_PX: f64 = 11.0;
 /// tallest `Ẳ` = 1.129, deepest `ỵ` = -0.466 -> 0.47 rounded up). Their sum bounds what a row must hold.
 const GLYPH_UP_EM: f64 = 1.129;
 const GLYPH_DOWN_EM: f64 = 0.47;
+/// x-height of Monaspace Krypton Regular in em (measured from MonaspaceKrypton-Regular.otf: both
+/// OS/2 sxHeight and the `x` outline top are 1027 at unitsPerEm = 2000).
+const KRYPTON_X_HEIGHT_EM: f64 = 1027.0 / 2000.0;
+/// KaTeX fontMetrics.xHeight in em, used to match math x-height to the surrounding text.
+const KATEX_X_HEIGHT_EM: f64 = 0.431;
 /// Pixels left between a row's deepest descender and the next row's tallest mark.
 const CLEARANCE_PX: i32 = 3;
 
 /// Distance between two rules in px: ceil((1.129 + 0.47) * 16) + 3 = 29.
 pub fn pitch() -> i32 {
     ((GLYPH_UP_EM + GLYPH_DOWN_EM) * FONT_PX).ceil() as i32 + CLEARANCE_PX
+}
+
+/// Logical em size in px for display math so its x-height matches Monaspace Krypton at `FONT_PX`.
+pub fn math_em_px() -> f64 {
+    math_em_for_font(FONT_PX)
+}
+
+/// Match the text x-height with the KaTeX x-height at any size.
+pub fn math_em_for_font(font_size: f64) -> f64 {
+    font_size * KRYPTON_X_HEIGHT_EM / KATEX_X_HEIGHT_EM
+}
+
+/// RGB components in [0, 1] for a 0xRRGGBB colour.
+pub fn rgb(hex: u32) -> (f64, f64, f64) {
+    let c = |shift: u32| ((hex >> shift) & 0xff) as f64 / 255.0;
+    (c(16), c(8), c(0))
 }
 
 /// Where the first baseline sits (drawing-area px, scroll 0) and the row pitch.
@@ -64,8 +86,8 @@ pub fn rule_ys(g: &Geometry, paragraphs: &[(f64, f64)], area_h: f64) -> Vec<f64>
 }
 
 fn set_hex(cr: &cairo::Context, hex: u32) {
-    let c = |shift: u32| ((hex >> shift) & 0xff) as f64 / 255.0;
-    cr.set_source_rgb(c(16), c(8), c(0));
+    let (r, g, b) = rgb(hex);
+    cr.set_source_rgb(r, g, b);
 }
 
 fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
@@ -110,6 +132,14 @@ pub fn image_rows(width: i32, w: i32, h: i32) -> i32 {
     ((drawn / pitch() as f64).ceil() as i32).max(1)
 }
 
+/// Rows of ruled paper that a display-math block of `source_lines` source lines and rendered
+/// `logical_height` px takes: at least its source lines, and enough whole rows for the image.
+pub fn math_rows(source_lines: i32, logical_height: f64) -> i32 {
+    source_lines
+        .max((logical_height / pitch() as f64).ceil() as i32)
+        .max(1)
+}
+
 /// A copy of `picture` that is `width` px wide on the logical page of a display at `scale`. Shrinking a
 /// screenshot costs about 14 ms, so it is done once and not on every draw.
 pub fn shrink(
@@ -129,6 +159,18 @@ pub fn shrink(
     }
     copy.set_device_scale(scale, scale);
     Some(copy)
+}
+
+/// Load a note's PNG or JPEG as a Cairo surface.
+pub fn load_picture(path: &Path) -> Option<cairo::ImageSurface> {
+    let texture = gdk::Texture::from_filename(path).ok()?;
+    let (w, h) = (texture.width(), texture.height());
+    let format = cairo::Format::ARgb32;
+    let stride = format.stride_for_width(w as u32).ok()?;
+    let mut data = vec![0u8; stride as usize * h as usize];
+    // GDK's default download format is the premultiplied ARGB32 that Cairo wants
+    texture.download(&mut data, stride as usize);
+    cairo::ImageSurface::create_for_data(data, format, w, h, stride).ok()
 }
 
 /// A picture made by `shrink`, its top left corner at (x, y): one device pixel for each of its own.
@@ -189,6 +231,15 @@ mod tests {
         assert_eq!(image_rows(280, 1200, 500), 5); // 116.7 px
         assert_eq!(image_rows(560, 1200, 500), 9); // twice as wide: 233 px
         assert_eq!(image_rows(280, 1000, 1), 1);
+    }
+
+    #[test]
+    fn a_formula_takes_at_least_its_source_lines_and_whole_rows() {
+        assert_eq!(math_rows(1, 29.0), 1);
+        assert_eq!(math_rows(1, 30.0), 2);
+        assert_eq!(math_rows(4, 50.0), 4);
+        assert_eq!(math_rows(4, 117.0), 5);
+        assert!((math_em_px() - 16.0 * 0.5135 / 0.431).abs() < 1e-9);
     }
 
     const G: Geometry = Geometry {

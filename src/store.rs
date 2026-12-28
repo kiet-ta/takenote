@@ -110,11 +110,17 @@ pub fn sanitize_title(raw: &str) -> String {
     t.trim_end().to_string()
 }
 
+fn is_math_delimiter(line: &str) -> bool {
+    matches!(line.trim(), r"\[" | r"\]" | "$$")
+}
+
 /// Title of a note = its first line that still has text after cleaning.
 pub fn title_of(content: &str) -> String {
     content
         .lines()
-        .filter(|l| parse_separator(l).is_none() && parse_image(l).is_none())
+        .filter(|l| {
+            parse_separator(l).is_none() && parse_image(l).is_none() && !is_math_delimiter(l)
+        })
         .map(sanitize_title)
         .find(|t| !t.is_empty())
         .unwrap_or_default()
@@ -292,6 +298,11 @@ impl Note {
         &self.dir
     }
 
+    /// Creation timestamp of the note ("YYYY-MM-DD HH.MM").
+    pub fn stamp(&self) -> &str {
+        &self.stamp
+    }
+
     /// Title part of the current file name, if the file exists.
     pub fn file_title(&self) -> Option<String> {
         let name = self
@@ -432,6 +443,14 @@ mod tests {
         assert_eq!(title_of("\n\n  Giải tích 2\nbody"), "Giải tích 2");
         assert_eq!(title_of("###\nreal title"), "real title");
         assert_eq!(title_of(""), "");
+    }
+
+    #[test]
+    fn math_delimiter_lines_are_never_a_title() {
+        assert_eq!(title_of("\\[\nE = mc^2\n\\]"), "E = mc^2");
+        assert_eq!(title_of("  $$  \n\\frac{a}{b}\n$$"), "\\frac{a}{b}");
+        assert_eq!(title_of("\\[\n\\]\nTiêu đề"), "Tiêu đề");
+        assert_eq!(title_of("$$\n$$"), "");
     }
 
     #[test]

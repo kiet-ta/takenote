@@ -16,6 +16,8 @@ Bấm một phím, gõ, bấm `Esc`. Mỗi ghi chú là một file Markdown thư
 - `Ctrl+K`: danh sách và tìm kiếm, không phân biệt hoa thường và dấu (`tieng viet` tìm được `tiếng việt`), hiểu ngày (`17/12`, `17/12/2026`, `2026-12-17`, `21:05`).
 - Gộp ghi chú nhỏ: trong danh sách, tick từ hai ghi chú, bấm `Gộp`, đặt tên rồi `Enter`. Các phần xếp theo thời gian, ngăn nhau bằng đường kẻ có ngày giờ, còn ghi chú cũ vào Thùng rác.
 - Ảnh: clipboard đang là ảnh (ảnh chụp màn hình, "sao chép hình ảnh" trên trình duyệt) thì `Ctrl+V` lưu vào `~/notes/images/` và hiện ngay trong note, rộng bằng trang. Nhấp đúp để mở trong trình duyệt. File ghi chú chỉ thêm một dòng `![](images/…)`.
+- Công thức toán: khối `\[…\]` và `$$…$$` được vẽ ngoại tuyến ngay trên giấy kẻ mà vẫn giữ thẳng dòng kẻ cho phần chữ phía dưới. Đưa con trỏ vào khối để hiện mã LaTeX sửa trực tiếp, rời khỏi khối sẽ vẽ lại; công thức lỗi vẫn hiện mã nguồn mờ, file `.md` không đổi.
+- Xuất PDF: `Ctrl+S` mở hộp thoại chọn nơi lưu (lần đầu gợi ý thư mục Downloads, các lần sau nhớ thư mục vừa chọn trong phiên) để xuất ghi chú thành file PDF khổ A4 sạch, chữ tiếng Việt sao chép được, giữ chữ đậm, vạch gộp, ảnh và công thức vector.
 - Giấy kẻ dòng: chữ nằm trên đường kẻ, kể cả dòng tự xuống hàng và dấu tiếng Việt chồng nhau.
 - Soạn thảo gọn: in đậm (lưu dạng `**chữ**`, dấu `**` được ẩn), xóa dòng, hoàn tác và làm lại.
 - Phát triển với fcitx5 và gõ Telex (fcitx5-bamboo).
@@ -141,6 +143,7 @@ Class cửa sổ (app id Wayland) là `io.github.kiet-ta.takenote`.
 | `Ctrl+B` | In đậm đoạn chọn; không chọn gì thì bật/tắt đậm khi đang gõ |
 | `Ctrl+Shift+K` | Xóa dòng hiện tại |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Hoàn tác / làm lại |
+| `Ctrl+S` | Xuất ghi chú ra PDF A4 (mở hộp thoại chọn chỗ lưu) |
 | `Ctrl+N` | Lưu trang này và mở trang mới |
 
 Chuột: kéo trên dòng chữ là bôi chọn. Kéo ở lề đỏ hoặc phần giấy trống dưới dòng cuối là di chuyển tờ giấy (con trỏ đổi thành bàn tay).
@@ -153,6 +156,7 @@ Dòng lệnh: `takenote` (bật/tắt), `takenote --background` (chạy nền, k
 - Thỉnh thoảng Hyprland mở cửa sổ mà không chuyển focus. Ứng dụng xin focus lại sau 150, 400 và 800 ms. Trong một lần chạy 40 vòng, cửa sổ luôn có focus trong vòng 1 giây; đó là mẫu đo, không phải bảo đảm.
 - Ẩn cửa sổ bằng phím tắt đúng lúc bộ gõ đang giữ một từ chưa chốt (Telex giữ từ cho đến khi bấm cách) có thể làm mất từ đó.
 - Nếu tiến trình bị tắt bằng SIGTERM, có thể mất tối đa khoảng 1 giây chữ gõ cuối. `takenote --quit` thì lưu trước.
+- Nếu hộp thoại lưu PDF của `Ctrl+S` mở trực tiếp trong tiến trình takenote (không qua `xdg-desktop-portal`), rule Hyprland chỉ khớp theo `class` có thể ép hộp thoại nhỏ thành `346×311`. Nếu gặp, thêm `title = "^takenote$"` vào phần `match` của window rule.
 - Kích thước, màu và phím tắt cố định trong mã nguồn, không có file cài đặt.
 - Chưa có soạn thảo kiểu vi, ảnh hay đồng bộ.
 
@@ -165,3 +169,5 @@ Dòng lệnh: `takenote` (bật/tắt), `takenote --background` (chạy nền, k
 ## Giấy phép
 
 [MIT](LICENSE)
+
+Chương trình nhúng font KaTeX (qua `ratex-katex-fonts`, [SIL OFL 1.1](assets/fonts/KaTeX-OFL.txt)) và Latin Modern Roman ([GUST Font License](assets/fonts/GUST-FONT-LICENSE.txt)) để vẽ công thức.
