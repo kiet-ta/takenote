@@ -20,7 +20,7 @@ ratex-katex-fonts = "0.1.16"
 ratex-layout = { version = "0.1.16", default-features = false }
 ratex-parser = { version = "0.1.16", default-features = false }
 ratex-types = "0.1.16"
-tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 unicode-normalization = "0.1"
 
 [profile.release]
